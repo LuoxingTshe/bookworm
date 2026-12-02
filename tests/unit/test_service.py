@@ -8,7 +8,6 @@ from typer.testing import CliRunner
 from conftest import FakeLLM, FakeOA
 from bookworm import cli, service
 from bookworm.config import Settings
-from bookworm.pipeline.build import BuildParams
 from bookworm.runtime import RetrievalRun
 
 runner = CliRunner()
@@ -31,60 +30,51 @@ def invoke(*args):
     return result, json.loads(lines[0])
 
 
-def test_build_json_is_a_single_result_object_with_compact_summary(tmp_path, monkeypatch):
+def test_run_json_is_a_single_result_object_with_compact_summary(tmp_path, monkeypatch):
     s = settings(tmp_path); fake(monkeypatch, s)
-    result, data = invoke('build', 'graph neural networks', '--source', 'openalex', '--no-obsidian', '--top', '3')
+    result, data = invoke('run', 'GNNs dock molecules', 'Graph models for molecules', '--stance', 'neutral',
+                          '--threshold', '5', '--source', 'openalex', '--top', '3')
     assert result.exit_code == 0, result.output
     r = service.RunResult.model_validate(data)
-    assert r.ok and r.complete and r.command == 'build'
+    assert r.ok and r.complete and r.command == 'run'
     assert r.summary.n_papers > 0 and len(r.summary.top_papers) == 3
     assert r.summary.top_papers[0].corpus_cites >= r.summary.top_papers[-1].corpus_cites
     assert (tmp_path / 'runs').resolve() in [p.resolve() for p in Path(r.corpus).parents]
     assert r.cleanup is not None and r.usage is not None
-    assert 'Parsing research intent' in result.stderr
+    assert 'Deriving keywords' in result.stderr
 
 
 def test_quiet_drops_progress(tmp_path, monkeypatch):
     s = settings(tmp_path); fake(monkeypatch, s)
-    result = runner.invoke(cli.app, ['--json', '--quiet', 'build', 'graph', '--source', 'openalex', '--no-obsidian'])
+    result = runner.invoke(cli.app, ['--json', '--quiet', 'run', 'GNNs dock molecules', '--source', 'openalex'])
     assert result.exit_code == 0 and result.stderr == ''
 
 
-def test_python_api_build_matches_cli(tmp_path, monkeypatch):
+def test_python_api_matches_cli(tmp_path, monkeypatch):
     s = settings(tmp_path); fake(monkeypatch, s)
     logs = []
-    r = service.build(BuildParams(prompt='graph', source='openalex', hops=0), obsidian=False, log=logs.append)
-    assert r.summary.n_papers > 0 and logs
-
-
-def test_unfinished_agent_reports_partial_result(tmp_path, monkeypatch):
-    from bookworm.agent import loop
-    s = settings(tmp_path); fake(monkeypatch, s)
-    monkeypatch.setattr(loop, 'run_agent', lambda *args, **kwargs: None)
-    result, data = invoke('agent', 'graph', '--no-obsidian')
-    assert result.exit_code == 3, result.output
-    assert data['complete'] is False and data['cleanup'] is None
-    assert any('partial result' in w for w in data['warnings'])
+    r = service.run({'claims': ['GNNs dock molecules'], 'source': 'openalex'}, log=logs.append)
+    assert r.summary.n_papers > 0 and logs and r.claims[0].status == 'found'
 
 
 def test_errors_are_typed_json(tmp_path, monkeypatch):
     s = settings(tmp_path, deepseek_api_key='')
     monkeypatch.setattr(service, 'get_settings', lambda: s)
-    result, data = invoke('build', 'graph', '--source', 'openalex')
-    assert result.exit_code == 2 and data == {'ok': False, 'command': 'build', 'protocol_version': '1', 'error': {
+    result, data = invoke('run', 'graph', '--source', 'openalex')
+    assert result.exit_code == 2 and data == {'ok': False, 'command': 'run', 'protocol_version': '2', 'error': {
         'code': 'config', 'message': data['error']['message']}}
     assert 'DEEPSEEK_API_KEY' in data['error']['message']
     assert not s.scib_corpora_dir.exists()  # no empty run directory left behind
 
     s = settings(tmp_path); fake(monkeypatch, s)
-    with RetrievalRun(s, s.scib_corpora_dir / 'holder', kind='build'):
-        result, data = invoke('build', 'graph', '--source', 'openalex')
+    with RetrievalRun(s, s.scib_corpora_dir / 'holder', kind='claim'):
+        result, data = invoke('run', 'GNNs dock molecules', '--source', 'openalex')
     assert result.exit_code == 75 and data['error']['code'] == 'busy'
 
     def boom(*args, **kwargs):
         raise OSError('disk full')
     monkeypatch.setattr(service, 'write_obsidian', boom)
-    result, data = invoke('build', 'graph', '--source', 'openalex')
+    result, data = invoke('run', 'GNNs dock molecules', '--source', 'openalex', '--obsidian')
     assert result.exit_code == 3 and data['error']['code'] == 'internal'
     assert data['stop_reason'] == 'output_failed' and Path(data['corpus']).exists()
 

@@ -1,11 +1,26 @@
 {
-  "protocol_version": "1",
-  "prompt": "Three-dimensional visibility analysis using point clouds in landscape architecture",
-  "mode": "agent",
+  "protocol_version": "2",
+  "claims": [
+    "Terrestrial laser scanning can estimate the carbon storage of individual trees",
+    {
+      "id": "C2",
+      "text": "Space syntax measures of path networks predict visitor movement in historic gardens",
+      "stance": "oppose"
+    },
+    {
+      "id": "C3",
+      "text": "Point clouds enable three-dimensional visibility analysis in landscape architecture",
+      "stance": "neutral"
+    }
+  ],
+  "stance": "support",
   "source": "auto",
   "tier": "quick",
-  "years": [2018, 2026],
-  "max_steps": 12,
+  "years": [
+    2010,
+    2026
+  ],
+  "max_rounds": 5,
   "max_tokens": 100000,
   "obsidian": false
 }

@@ -1,10 +1,8 @@
-"""Obsidian vault export: one note per paper + a Base (table views) + a Canvas (citation network) + an overview.
+"""Obsidian vault export: one note per paper + a Base (table views) + an overview.
 
 Layout of the output folder (open it as a vault, or write it into an existing vault with vault_root):
-    总览.md            overview: need, intent, queries, PRISMA flow (mermaid), embedded Base, link to the Canvas
+    总览.md            overview: claims and their citable papers, queries, embedded Base
     文献库.base         Obsidian Bases table views over the paper notes' properties (Obsidian >= 1.9)
-    引用图谱.canvas     JSON Canvas 1.0: fCoSE network layout (bookworm/layout/layout.cjs), edges
-                       citing -> cited with relation labels/colours, plus a colour legend
     papers/*.md        properties (frontmatter) + abstract + typed citation links
     <vault>/.obsidian/graph.json   colour groups for the core Graph view (origin / seed / retracted tags), merged
                        into the vault's existing settings; only groups querying tag:#bookworm/ are ours
@@ -15,12 +13,8 @@ share one vault. Everything after NOTES_MARKER in a note is user-owned and survi
 
 from __future__ import annotations
 
-import hashlib
 import json
-import math
 import re
-import shutil
-import subprocess
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -30,7 +24,7 @@ from .models import Corpus, Paper, Prisma
 NOTES_MARKER = "%% bookworm:notes — 此行以下的内容在重新导出时保留 %%"
 DEFAULT_NOTES = "\n## 我的笔记\n\n"
 PAPERS_DIR = "papers"
-OVERVIEW, BASE, CANVAS = "总览.md", "文献库.base", "引用图谱.canvas"
+OVERVIEW, BASE = "总览.md", "文献库.base"
 
 ORIGIN_NAMES = {
     "seed": "种子文献", "wos_search": "WoS 检索", "openalex_search": "OpenAlex 检索", "backward": "后向扩展（参考文献）",
@@ -40,21 +34,10 @@ RELATION_NAMES = {
     "extends": "扩展/改进", "uses_method": "使用方法", "uses_data": "使用数据", "compares": "对比", "critiques": "质疑",
     "background": "背景引用",
 }
-# Node colours: the former dev renderer's --o-* tokens, so the Canvas and the
-# Graph view colour a paper the same way. Retracted papers use Canvas preset "1" (the theme's red).
+# Graph view node colours by origin; retracted papers are red.
 ORIGIN_COLORS = {"seed": "#d99a00", "openalex_search": "#2f6fdb", "wos_search": "#2f6fdb", "backward": "#2a9d8f",
                  "forward": "#8e5bd6", "cocited": "#c2410c", "agent": "#e07a2f"}
-RETRACTED_COLOR = "1"
 RETRACTED_RGB = "#e03131"
-RELATION_COLORS = {"extends": "#e0457b", "uses_method": "#2a9d8f", "uses_data": "#3a86ff", "compares": "#f4a261",
-                   "critiques": "#d62828"}
-
-# Canvas geometry (px)
-NODE_W, NODE_H, H_GAP = 320, 150, 40
-LEGEND_GAP = 160
-# Layout: fCoSE network (bookworm/layout/layout.cjs) under Node.js, seeded so re-exports are stable
-LAYOUT_JS = Path(__file__).resolve().parent / "layout" / "layout.cjs"
-LAYOUT_SEED, LAYOUT_TIMEOUT = 42, 120
 GRAPH_TAG_PREFIX = "tag:#bookworm/"
 
 
@@ -65,7 +48,6 @@ class VaultReport:
     notes_kept_user_text: int = 0  # existing notes whose user section was carried over
     stale_removed: list[str] = field(default_factory=list)
     stale_kept: list[str] = field(default_factory=list)  # no longer in the corpus but holding user notes
-    canvas_layout: str = ""  # fcose / cose (layout.cjs under Node.js) or spring (networkx fallback)
     graph_colors: Path | None = None  # .obsidian/graph.json we merged colour groups into (None: left untouched)
 
 
@@ -156,8 +138,6 @@ def export_vault(corpus: Corpus, out_dir: Path, vault_root: Path | None = None) 
             report.stale_kept.append(f.name)
 
     (out_dir / BASE).write_text(_base_file(prefix), encoding="utf-8")
-    canvas, report.canvas_layout = _canvas(corpus, names, indeg, prefix)
-    (out_dir / CANVAS).write_text(json.dumps(canvas, ensure_ascii=False, indent=1), encoding="utf-8")
     report.graph_colors = write_graph_colors(vault_root)
     overview = out_dir / OVERVIEW
     overview_user = _user_section(overview)
@@ -299,146 +279,6 @@ def _base_file(prefix: str) -> str:
     ]) + "\n"
 
 
-# ---------- Canvas ----------
-def _cid(*parts: str) -> str:
-    return hashlib.sha1("|".join(parts).encode()).hexdigest()[:16]
-
-
-def _run_layout_js(payload: dict) -> tuple[dict[str, tuple[float, float]], str] | None:
-    """Card centres from the fCoSE layout (bookworm/layout/layout.cjs under Node); None if unavailable."""
-    node = shutil.which("node")
-    if not node or not LAYOUT_JS.exists():
-        return None
-    try:
-        r = subprocess.run([node, str(LAYOUT_JS)], input=json.dumps(payload), capture_output=True, text=True,
-                           timeout=LAYOUT_TIMEOUT, check=True)
-        out = json.loads(r.stdout)
-        pos = {k: (float(v["x"]), float(v["y"])) for k, v in out["positions"].items()}
-    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
-        return None
-    if set(pos) != {n["id"] for n in payload["nodes"]} or not all(map(math.isfinite, (c for xy in pos.values() for c in xy))):
-        return None
-    return pos, out.get("layout", "fcose")
-
-
-def separate_bounds(pos: dict[str, tuple[float, float]], w: float, h: float, gutter: float) -> dict:
-    """Port of NetworkLayout's separateBounds for equal-sized cards: the smallest uniform scale that leaves a gutter
-    between every pair of boxes (angles, and so edge crossings, are preserved)."""
-    seen: set[tuple[float, float]] = set()
-    pos = dict(pos)
-    for k, (x, y) in pos.items():
-        while (x, y) in seen:
-            x += w + gutter
-        seen.add((x, y))
-        pos[k] = (x, y)
-    pts = list(pos.values())
-    scale = 1.0
-    for i, (ax, ay) in enumerate(pts):
-        for bx, by in pts[i + 1:]:
-            dx, dy = abs(bx - ax), abs(by - ay)
-            sx = (w + gutter) / dx if dx else math.inf
-            sy = (h + gutter) / dy if dy else math.inf
-            scale = max(scale, min(sx, sy))
-    return {k: (x * scale, y * scale) for k, (x, y) in pos.items()}
-
-
-def network_positions(corpus: Corpus, spacing: float = 1.0) -> tuple[dict[str, tuple[float, float]], str]:
-    """Card centres for the citation network, plus the engine used ("fcose" / "cose" via Node, else "spring").
-
-    fCoSE network layout: positions come from citation links only, years are not a constraint.
-    Without Node.js, networkx's Fruchterman-Reingold spring layout + the same bounding-box separation stand in.
-    """
-    ids = [p.id for p in corpus.papers]
-    known = set(ids)
-    edges = [(e.source, e.target) for e in corpus.edges
-             if e.source in known and e.target in known and e.source != e.target]
-    if not ids:
-        return {}, "none"
-    payload = {"nodes": [{"id": i, "width": NODE_W, "height": NODE_H} for i in ids],
-               "edges": [{"source": s, "target": t} for s, t in edges], "spacing": spacing, "seed": LAYOUT_SEED}
-    got = _run_layout_js(payload)
-    if got:
-        return got
-    import networkx as nx
-
-    g = nx.Graph()
-    g.add_nodes_from(ids)
-    g.add_edges_from(edges)
-    raw = nx.spring_layout(g, seed=LAYOUT_SEED, iterations=200)
-    pos = {k: (float(x), float(y)) for k, (x, y) in raw.items()}
-    return separate_bounds(pos, NODE_W, NODE_H, 2 * H_GAP * spacing), "spring"
-
-
-def _sides(a: tuple[float, float], b: tuple[float, float]) -> tuple[str, str]:
-    """Facing sides of two cards, judged against the card's aspect ratio so edges leave from the nearest side."""
-    dx, dy = b[0] - a[0], b[1] - a[1]
-    if abs(dx) * NODE_H >= abs(dy) * NODE_W:
-        return ("right", "left") if dx >= 0 else ("left", "right")
-    return ("bottom", "top") if dy >= 0 else ("top", "bottom")
-
-
-def _canvas(corpus: Corpus, names: dict[str, str], indeg: Counter, prefix: str) -> tuple[dict, str]:
-    by_id = {p.id: p for p in corpus.papers}
-    centres, engine = network_positions(corpus)
-    # Top-left corners on an integer grid, shifted so the network starts at (0, 0)
-    x0 = min((x for x, _ in centres.values()), default=0) - NODE_W / 2
-    y0 = min((y for _, y in centres.values()), default=0) - NODE_H / 2
-    corner = {k: (round(x - NODE_W / 2 - x0), round(y - NODE_H / 2 - y0)) for k, (x, y) in centres.items()}
-    cards = [_card(p, names[p.id], indeg[p.id], prefix, *corner[p.id]) for p in corpus.papers]
-    edges = []
-    for e in corpus.edges:
-        if e.source not in by_id or e.target not in by_id or e.source == e.target:
-            continue
-        from_side, to_side = _sides(centres[e.source], centres[e.target])
-        ed = {"id": _cid("edge", e.source, e.target), "fromNode": _cid("paper", e.source), "fromSide": from_side,
-              "toNode": _cid("paper", e.target), "toSide": to_side, "toEnd": "arrow"}
-        if e.relation and e.relation.label != "background":
-            ed["label"] = RELATION_NAMES[e.relation.label]
-            ed["color"] = RELATION_COLORS[e.relation.label]
-        edges.append(ed)
-    # Groups first so they render beneath the cards
-    return {"nodes": _legend(corpus) + cards, "edges": edges}, engine
-
-
-def _legend(corpus: Corpus) -> list[dict]:
-    """Colour key in a group to the left of the network: one swatch card per origin / relation present."""
-    if not corpus.papers:
-        return []
-    origins = list(dict.fromkeys(p.origin for p in corpus.papers if p.origin in ORIGIN_COLORS))
-    rels = list(dict.fromkeys(e.relation.label for e in corpus.edges
-                              if e.relation and e.relation.label in RELATION_COLORS))
-    items = [(ORIGIN_NAMES.get(o, o), ORIGIN_COLORS[o]) for o in origins]
-    if any(p.retracted for p in corpus.papers):
-        items.append(("已撤稿", RETRACTED_COLOR))
-    items += [(f"→ {RELATION_NAMES[r]}（引用边）", RELATION_COLORS[r]) for r in rels]
-    w, h, gap, pad = 240, 50, 12, 30
-    head = 110
-    x = -(w + 2 * pad) - LEGEND_GAP
-    nodes = [{"id": _cid("legend"), "type": "group", "label": "图例", "x": x, "y": 0, "width": w + 2 * pad,
-              "height": head + len(items) * (h + gap) + pad}]
-    nodes.append({"id": _cid("legend", "note"), "type": "text", "x": x + pad, "y": pad, "width": w, "height": head - pad,
-                  "text": "箭头：施引 → 被引\n位置按引用关系排布，年份见卡片\n★ 种子文献"})
-    for i, (label, color) in enumerate(items):
-        nodes.append({"id": _cid("legend", label), "type": "text", "x": x + pad, "y": head + i * (h + gap),
-                      "width": w, "height": h, "text": label, "color": color})
-    return nodes
-
-
-def _card(p: Paper, name: str, corpus_cites: int, prefix: str, x: int, y: int) -> dict:
-    star = " ★" if p.is_seed else ""
-    warn = " ⚠️已撤稿" if p.retracted else ""
-    title = p.title if len(p.title) <= 110 else p.title[:107] + "…"
-    stats = [f"相关度 {p.relevance.score:g}" if p.relevance else None,
-             f"被引 {p.cited_by_count}" if p.cited_by_count is not None else None, f"库内 {corpus_cites}"]
-    text = (f"**[[{prefix}{PAPERS_DIR}/{name}|{short_label(p)}]]**{star}{warn}\n{title}\n\n"
-            + " · ".join(s for s in stats if s))
-    node = {"id": _cid("paper", p.id), "type": "text", "x": x, "y": y, "width": NODE_W, "height": NODE_H, "text": text}
-    color = RETRACTED_COLOR if p.retracted else ORIGIN_COLORS.get(p.origin)
-    if color:
-        node["color"] = color
-    return node
-
-
 # ---------- Graph view ----------
 def _rgb(color: str) -> int:
     return int(color.lstrip("#"), 16)
@@ -500,11 +340,20 @@ def _overview(corpus: Corpus, indeg: Counter, link, prefix: str) -> str:
              f"# {m.prompt or '文献图谱'}", ""]
     lines += [f"{st.get('n_papers', len(corpus.papers))} 篇文献（种子 {st.get('n_seeds', 0)}）· "
               f"{st.get('n_edges', len(corpus.edges))} 条库内引用 · 年份 {st.get('year_span')}", "",
-              f"- 引用图谱（网状布局，箭头指向被引文献）：[[{prefix}{CANVAS}]]；"
-              "也可打开 Graph view，节点按来源着色",
+              "- 引用关系：打开 Graph view，节点按来源着色，箭头指向被引文献",
               f"- 文献表：[[{prefix}{BASE}]]（需要 Obsidian 1.9 及以上）", ""]
     if it:
         lines += ["## 研究意图", "", it.topic, ""] + [f"- {q}" for q in it.research_questions] + [""]
+    if m.claims:
+        lines += ["## Claims", ""]
+        for rep in m.claims:
+            mark = "✓" if rep.status == "found" else "✗"
+            stance = {"support": "支持", "oppose": "反对", "neutral": "中立"}[rep.claim.stance]
+            lines.append(f"- {mark} **{rep.claim.id}**［{stance}］{rep.claim.text}（{len(rep.rounds)} 轮）")
+            lines += [f"    - {link(pid)}" for pid in rep.citable if any(p.id == pid for p in corpus.papers)]
+            if rep.error:
+                lines.append(f"    - {rep.error}")
+        lines.append("")
     if m.queries:
         lines += ["## 检索式", ""] + [f"- `{q}`" for q in m.queries] + [""]
     if m.summary:

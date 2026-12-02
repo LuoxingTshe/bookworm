@@ -42,7 +42,7 @@ class RetrievalRun:
             raise BusyError('Another retrieval is using this results directory; wait for it to finish.') from None
         try:
             self.directory.mkdir(parents=True, exist_ok=True)
-            if self.kind in {'build', 'agent'} and any(self.directory.iterdir()):
+            if self.kind == 'claim' and any(self.directory.iterdir()):
                 raise InputError('Retrieval output must be a new, empty directory; previous results are preserved.')
             self._state('running')
         except BaseException:

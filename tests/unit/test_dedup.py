@@ -4,18 +4,13 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from conftest import FakeLLM, FakeOA
-from bookworm.agent.tools import AgentContext, t_add
 from bookworm.cli import app
 from bookworm.dedup import deduplicate, match_rule
 from bookworm.evaluate import recall_report
-from bookworm.models import Corpus, Edge, EdgeRelation, Paper, Relevance, ResearchIntent
+from bookworm.models import Corpus, Edge, EdgeRelation, Paper, Relevance
 from bookworm.obsidian import export_vault
-from bookworm.pipeline.build import BuildParams, build_corpus
-from bookworm.pipeline.gaps import top_missing_refs
 from bookworm.pipeline.relations import build_edges
 from bookworm.store import CorpusStore
-from bookworm.trace import Tracer
 
 
 @pytest.fixture
@@ -109,7 +104,6 @@ def test_citation_aliases_no_self_loops_no_lost_labels(records, tmp_path):
     assert edge.provenance == 'openalex_version_mapped'
     assert set(edge.record_pairs) == {('W8', pre.id), ('W8', pub.id)}
     assert pub.external_refs_count == 0
-    assert top_missing_refs([citing], store, min_count=1) == []
     store.save(tmp_path / 'c.json')
     loaded = CorpusStore.load(tmp_path / 'c.json')
     assert build_edges(loaded) == store.corpus.edges
@@ -125,36 +119,6 @@ def test_recall_counts_aliases_once(records):
     report = recall_report(store.finalize(), [Paper(id='SURVEY', referenced_works=[pre.id, pub.id])])
     assert report.gold_size == report.found == report.corpus_size == 1
     assert report.recall == report.gold_share_of_corpus == 1
-
-
-def test_agent_version_merge_at_cap_preserves_seen_and_seed(records):
-    pub, pre = pair(records)
-    pre.is_seed = True
-    pre.relevance = Relevance(score=10)
-    store = CorpusStore(Corpus(papers=[pre]))
-    ctx = AgentContext(store, FakeLLM(), FakeOA(), None, ResearchIntent(topic='rockery'), Tracer(), max_papers=1)
-    ctx.seen.add(pub)
-    before = pub.model_dump()
-    result = t_add(ctx, {'ids': [pub.id]})
-    assert result['added'] == [pub.id] and len(store) == 1
-    assert store.get(pre.id).is_seed and ctx.n_added == 0
-    assert pub.model_dump() == before
-    other = Paper(id='W999', title='Different study', relevance=Relevance(score=9))
-    ctx.seen.add(other)
-    assert t_add(ctx, {'ids': [other.id]})['rejected_corpus_full'] == [other.id]
-
-
-def test_build_filters_versions_before_size_cap(records, tmp_path):
-    pub, pre = pair(records)
-    pub.title = pre.title = 'Graph neural networks for quantitative analysis of Chinese classical garden rockeries'
-    other = Paper(id='W999', title='Graph models for other molecules', doi='10.1/other', authors=['Other'], year=2024)
-    oa = FakeOA({p.id: p for p in [pub, pre, other]})
-    params = BuildParams(prompt='graph', source='openalex', hops=0, gap_fill=False, max_papers=2)
-    store = build_corpus(params, FakeLLM(), oa, None, Tracer(), tmp_path / 'c.json', log=lambda _: None,
-                         frozen_intent=ResearchIntent(topic='graph', keywords_en=['graph']))
-    assert {p.id for p in store.papers} == {pub.id, other.id}
-    assert store.corpus.meta.prisma.included == 2
-    assert store.corpus.meta.deduplication['last_pass']['merged'] == 1
 
 
 def test_cli_preserves_source_and_exports_versions(records, tmp_path):

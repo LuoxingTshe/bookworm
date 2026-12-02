@@ -5,13 +5,15 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 Origin = Literal["seed", "wos_search", "openalex_search", "backward", "forward", "cocited", "agent"]
 RelationLabel = Literal["extends", "uses_method", "uses_data", "compares", "critiques", "background"]
 
 
 class ResearchIntent(BaseModel):
+    """Legacy: read from corpora built by Bookworm 2.0 intent-driven runs; no longer produced."""
+
     topic: str
     research_questions: list[str] = Field(default_factory=list)
     core_concepts: list[str] = Field(default_factory=list)
@@ -27,6 +29,139 @@ class Relevance(BaseModel):
     score: float
     reason: str = ""
     flag: str | None = None  # e.g. "no_abstract": scored from the title only
+
+
+# ---------- claim-driven retrieval ----------
+Verdict = Literal["supports", "partial", "contradicts", "unrelated"]
+Stance = Literal["support", "oppose", "neutral"]
+STANCES: tuple[str, ...] = ("support", "oppose", "neutral")
+STANCE_ALIASES: dict[str, str] = {
+    "support": "support", "supports": "support", "supporting": "support", "pro": "support",
+    "支持": "support", "正": "support", "正面": "support",
+    "oppose": "oppose", "opposes": "oppose", "opposing": "oppose", "against": "oppose", "contra": "oppose",
+    "refute": "oppose", "counter": "oppose", "反对": "oppose", "反": "oppose", "反面": "oppose", "质疑": "oppose",
+    "neutral": "neutral", "balanced": "neutral", "中立": "neutral", "中性": "neutral",
+}
+# Verdicts that make a paper citable for a claim under each stance.
+CITABLE_VERDICTS: dict[str, frozenset[str]] = {
+    "support": frozenset({"supports"}),
+    "oppose": frozenset({"contradicts"}),
+    "neutral": frozenset({"supports", "partial", "contradicts"}),
+}
+
+
+def parse_stance(value) -> str | None:
+    """Map a stance or alias (支持 / 反对 / 中立, support / oppose / neutral, …) to its canonical name."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    stance = STANCE_ALIASES.get(str(value).strip().lower())
+    if stance is None:
+        raise ValueError(f"unknown stance {value!r}; use support (支持), oppose (反对) or neutral (中立)")
+    return stance
+
+
+class Claim(BaseModel):
+    """One statement from a manuscript that needs a citable source.
+
+    stance is the preset position the citation must take: support (支持) needs papers that support the claim,
+    oppose (反对) papers that contradict it, neutral (中立) any paper that directly addresses it. It steers the
+    keywords, their revision between rounds, and which verdicts count as citable.
+    """
+
+    id: str
+    text: str
+    context: str | None = None  # surrounding manuscript text or field, to disambiguate terminology
+    stance: Stance = "support"
+
+    @field_validator("stance", mode="before")
+    @classmethod
+    def _canonical_stance(cls, value):
+        return parse_stance(value) or "support"
+
+
+MAX_CLAIMS = 50
+
+
+def normalize_claims(value, default_stance: str | None = None) -> list[Claim]:
+    """Accept a claim string, or a list of strings / dicts / Claims; assign ids C1, C2, … where missing.
+
+    Claims without an explicit stance take `default_stance` (default: support)."""
+    if value is None:
+        return []
+    if isinstance(value, (str, dict, Claim)):
+        value = [value]
+    if not isinstance(value, (list, tuple)):
+        raise ValueError("claims must be a list")
+    default = parse_stance(default_stance) or "support"
+    out: list[Claim] = []
+    for i, item in enumerate(value, 1):
+        if isinstance(item, Claim):
+            item = item.model_dump()
+        elif isinstance(item, str):
+            item = {"text": item}
+        elif not isinstance(item, dict):
+            raise ValueError(f"claim {i} must be a string or an object with a text field")
+        text = str(item.get("text") or "").strip()
+        if not text:
+            raise ValueError(f"claim {i} has no text")
+        cid = str(item.get("id") or f"C{i}").strip()
+        unknown = set(item) - {"id", "text", "context", "stance"}
+        if unknown:
+            raise ValueError(f"claim {cid} has unknown field(s): {', '.join(sorted(unknown))}")
+        context = str(item.get("context") or "").strip() or None
+        out.append(Claim(id=cid, text=text, context=context, stance=parse_stance(item.get("stance")) or default))
+    ids = [c.id for c in out]
+    if len(set(ids)) != len(ids):
+        raise ValueError("claim ids must be unique")
+    if len(out) > MAX_CLAIMS:
+        raise ValueError(f"at most {MAX_CLAIMS} claims per request")
+    return out
+
+
+class KeywordFacet(BaseModel):
+    """A concept a matching paper must mention; terms are interchangeable English variants (OR)."""
+
+    concept: str
+    terms: list[str] = Field(default_factory=list)
+
+
+class ClaimKeywords(BaseModel):
+    """LLM-derived search terms for one claim; facets are combined with AND."""
+
+    facets: list[KeywordFacet] = Field(default_factory=list)
+    keywords: list[str] = Field(default_factory=list)
+    rationale: str = ""
+
+
+class ClaimEvidence(BaseModel):
+    """What one paper's abstract says about one claim (the judgement does not see the stance)."""
+
+    claim_id: str
+    stance: Stance = "support"  # the stance the paper was accepted for
+    verdict: Verdict
+    score: float  # 0-10 strength of the abstract's evidence for its verdict
+    evidence: str = ""  # what in the abstract bears on the claim
+    round: int = 1
+
+
+class ClaimRound(BaseModel):
+    round: int
+    keywords: ClaimKeywords
+    queries: list[str] = Field(default_factory=list)
+    hits: int = 0  # unique records returned by all sources
+    judged: int = 0  # abstracts sent to the LLM
+    no_abstract: int = 0  # skipped: the claim cannot be judged without an abstract
+    verdicts: dict[str, int] = Field(default_factory=dict)  # verdict -> count among this round's judged abstracts
+    citable: list[str] = Field(default_factory=list)  # paper ids matching the claim's stance
+    warnings: list[str] = Field(default_factory=list)
+
+
+class ClaimReport(BaseModel):
+    claim: Claim
+    status: Literal["found", "failed"] = "failed"
+    rounds: list[ClaimRound] = Field(default_factory=list)
+    citable: list[str] = Field(default_factory=list)  # paper ids, strongest first
+    error: str | None = None
 
 
 class PaperRecord(BaseModel):
@@ -50,6 +185,7 @@ class PaperRecord(BaseModel):
     external_refs_count: int = 0
     external_cited_by: int = 0
     notes: list[str] = Field(default_factory=list)
+    claim_evidence: list[ClaimEvidence] = Field(default_factory=list)  # claims this paper can be cited for
 
     @property
     def text(self) -> str:
@@ -116,7 +252,8 @@ class Meta(BaseModel):
     created_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat(timespec="seconds"))
     prompt: str = ""
     seeds: list[str] = Field(default_factory=list)
-    intent: ResearchIntent | None = None
+    intent: ResearchIntent | None = None  # legacy: corpora built by the removed intent-driven modes
+    claims: list[ClaimReport] = Field(default_factory=list)  # claim-driven runs only
     queries: list[str] = Field(default_factory=list)
     params: dict = Field(default_factory=dict)
     usage: Usage = Field(default_factory=Usage)

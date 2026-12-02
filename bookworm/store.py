@@ -170,6 +170,8 @@ class CorpusStore:
             dst.origin = src.origin
         dst.hop = min(dst.hop, src.hop)
         dst.notes.extend(n for n in src.notes if n not in dst.notes)
+        known = {e.claim_id for e in dst.claim_evidence}
+        dst.claim_evidence.extend(e for e in src.claim_evidence if e.claim_id not in known)
         # Upgrade a WoS-only record to its OpenAlex id
         if dst.id.startswith("WOS:") and not src.id.startswith("WOS:"):
             dst.id = src.id

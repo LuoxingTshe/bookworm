@@ -13,13 +13,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
       - run: python -m pip install -e '.[dev]'
       - run: ruff check bookworm tests/unit
       - run: python -m pytest -q
-      - run: node --test tests/unit/test_network_layout.cjs
       - run: python -m build
       - name: Verify installed wheel outside source tree
         run: |
@@ -28,4 +24,4 @@ jobs:
           cd /tmp
           /tmp/bookworm-wheel/bin/bookworm --version
           /tmp/bookworm-wheel/bin/bookworm --json schema
-          /tmp/bookworm-wheel/bin/python -c "from bookworm.obsidian import LAYOUT_JS; assert LAYOUT_JS.is_file()"
+          /tmp/bookworm-wheel/bin/python -c "import bookworm.obsidian, bookworm.pipeline.claims"
