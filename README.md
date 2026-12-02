@@ -20,6 +20,14 @@ cp .env.example .env
 
 `doctor` checks configuration locally, without exposing keys or contacting providers. It does **not** verify network connectivity, account permissions, or remaining API credit. OpenAlex access and limits depend on your account and the provider's current policy.
 
+### Network access required for retrieval
+
+**Run retrieval in a network-enabled environment from the first attempt.** `run` and `task` need outbound HTTPS access to DeepSeek and the literature providers: Web of Science (when configured) and OpenAlex. A successful `doctor` result only confirms local configuration; it does not mean these services are reachable.
+
+When delegating from a shell-capable agent in a network-restricted sandbox, obtain the execution environment's network permission before the first `run` or `task`, and keep using that network-enabled context for later retrieval calls. Do not first run in a known network-blocked sandbox or repeatedly retry the same connection failure there. `--source openalex` still requires network access and does not bypass sandbox restrictions.
+
+Connection and HTTP failures are reported as `upstream` errors (exit 69, or 3 once a partial result exists), never as `no_citable_literature`. Check network access and the provider's reported error before retrying: HTTP errors may also mean account, quota or rate-limit problems. Failed individual queries are listed in `warnings` with their HTTP status. Rerun a claim that failed with **无法检索到可引用文献** while its queries were failing, rather than reporting it as having no literature. Preserve the returned artifacts and report `complete: false` when retrieval is incomplete. Offline commands (`stats`, `export`, `deduplicate`, `traverse`, `obsidian`) need no network access.
+
 Use `bookworm --home /path/to/workspace ...` or `BOOKWORM_HOME` to load that workspace's `.env` and resolve configured data directories. Otherwise the current directory is the workspace. Explicit input/output paths are relative to the caller's working directory. Environment variables override `.env`.
 
 ## Find citable sources for claims
