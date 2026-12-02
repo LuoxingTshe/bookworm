@@ -12,6 +12,7 @@ description: 用 Bookworm 蠹为论文中的具体论断（claim）检索可引�
 1. 以用户指定的项目目录为工作区；也可读取 `BOOKWORM_HOME`（兼容 `SCIBOOSTER_HOME`）。不要猜测用户目录。
 2. 使用 `bookworm --home /absolute/workspace --json doctor` 检查配置。它只检查配置是否存在，不验证网络、密钥有效性或配额。缺配置时报告缺少的变量名，绝不读取或回传密钥值。
 3. 没有安装时，按本仓库 README 安装。运行需要 DeepSeek 和数据源的网络权限；离线导出和统计不需要密钥。
+4. 在已知限制联网的沙箱中，首次 `run` / `task` 之前就取得执行环境要求的网络权限，后续检索沿用可联网的执行方式；不要先在断网沙箱里试跑，也不要反复重试同一个连接失败。`doctor` 通过不代表网络可用，`source: openalex` 也绕不过沙箱的网络限制。连接或 HTTP 错误报为 `upstream`，不是「无法检索到可引用文献」；重试前先检查网络，以及提供方报告的账户、额度或限速错误。单条查询失败会连同 HTTP 状态码列在 `warnings` 中；某条 claim 失败时如果它的查询也在报错，应排除原因后重跑，不要报告为没有文献。详见 README 的 Network access required for retrieval。
 
 ## 执行
 
