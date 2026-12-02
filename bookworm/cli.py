@@ -171,8 +171,6 @@ def _print_obsidian(info: service.ObsidianInfo | None) -> None:
         return
     kept = f" (kept your text in {info.notes_kept_user_text})" if info.notes_kept_user_text else ""
     console.print(f"[green]✓ Obsidian:[/] {info.notes_written} notes{kept} → {info.overview}")
-    if info.canvas_layout == "spring":
-        console.print("  [yellow]Canvas laid out with the networkx fallback: install Node.js to use the fCoSE layout[/]")
     if info.stale_removed:
         console.print(f"  removed {len(info.stale_removed)} notes no longer in the corpus")
     for name in info.stale_kept:
@@ -280,7 +278,7 @@ def obsidian_cmd(
     vault: Optional[Path] = typer.Option(None, help="Existing vault to write into (default: SCIB_OBSIDIAN_VAULT, else <run>/obsidian)"),
     folder: Optional[str] = typer.Option(None, help="Folder inside the vault (default Bookworm/<run>)"),
 ):
-    """Write (or refresh) the Obsidian vault output: paper notes, a Base, a citation Canvas, an overview note."""
+    """Write (or refresh) the Obsidian vault output: paper notes, a Base table and an overview note."""
     with _task("obsidian"):
         r = service.obsidian(corpus, vault=vault, folder=folder)
         if not _emit(r):

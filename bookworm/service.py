@@ -71,7 +71,6 @@ class ObsidianInfo(BaseModel):
     notes_kept_user_text: int = 0
     stale_removed: list[str] = Field(default_factory=list)
     stale_kept: list[str] = Field(default_factory=list)
-    canvas_layout: str = ""
 
 
 class Result(BaseModel):
@@ -331,7 +330,6 @@ def write_obsidian(corpus: Corpus, corpus_path: Path, vault: Path | None = None,
     return ObsidianInfo(
         dir=str(out), overview=str(out / OVERVIEW), vault_root=str(root), notes_written=rep.notes_written,
         notes_kept_user_text=rep.notes_kept_user_text, stale_removed=rep.stale_removed, stale_kept=rep.stale_kept,
-        canvas_layout=rep.canvas_layout,
     )
 
 
@@ -349,7 +347,6 @@ def _run_paths(settings: Settings, prompt: str, out: Path | None) -> tuple[Path,
 # ---------- tasks ----------
 def doctor(source: str = "auto") -> DoctorResult:
     """Offline readiness check; never returns credential values or calls an API."""
-    import shutil
     from . import __version__
     from .config import workspace
 
@@ -363,7 +360,7 @@ def doctor(source: str = "auto") -> DoctorResult:
         warnings.append("WOS_API_KEY is not configured")
     return DoctorResult(command="doctor", ready=ready, source=selected, version=__version__, warnings=warnings,
         capabilities={"llm": bool(settings.deepseek_api_key), "wos": bool(settings.wos_api_key),
-                      "openalex_key": bool(settings.openalex_api_key), "node": shutil.which("node") is not None,
+                      "openalex_key": bool(settings.openalex_api_key),
                       "offline_commands": True},
         paths={"workspace": str(workspace()), "runs": str(settings.scib_corpora_dir.resolve()),
                "cache": str(settings.scib_cache_dir.resolve())})

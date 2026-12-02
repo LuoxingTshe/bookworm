@@ -8,7 +8,7 @@ Formerly **SCIBooster**. Existing corpus files, legacy environment names and Obs
 
 ## Install
 
-Python 3.10+ on macOS or Linux. Node.js is optional for the bundled fCoSE graph layout; Python provides a fallback.
+Python 3.10+ on macOS or Linux.
 
 ```bash
 python3 -m venv .venv
@@ -127,7 +127,7 @@ Each run has its own directory under `artifacts/runs/`:
 | `checkpoint.json` | Recoverable state, saved after each claim |
 | `trace.jsonl` | API events, one `claim_round` event per round, and usage; no API keys |
 | `.bookworm-run.json` | Running / completed / incomplete status |
-| `obsidian/` | Optional notes, table, citation Canvas, and an overview listing each claim with its citable papers |
+| `obsidian/` | Optional paper notes, a Base table, Graph-view colours, and an overview listing each claim with its citable papers |
 
 **Earlier runs are never automatically deleted.** Failed and interrupted runs retain their cache and checkpoints. `run`/`task` keep the HTTP cache unless `--clear-cache` is given. `artifacts/archive/` and existing research materials remain outside the runtime lifecycle.
 
@@ -152,16 +152,15 @@ bookworm eval path/to/corpus.json --gold 'survey DOI'
 - `bookworm/sources/`, `llm/`: provider clients, cache, centralized prompts and accounting.
 - `models.py`, `store.py`, `dedup.py`: corpus schema, persistence and conservative version merging.
 - `runtime.py`, `persistence.py`, `trace.py`: locking, atomic writes, checkpoints and audit events.
-- `obsidian.py`, `layout/`: offline graph and notes export, including vendored licenses.
+- `obsidian.py`: offline Obsidian notes, Base table and Graph-view colour export.
 
 ```bash
 python -m pytest -q
 ruff check bookworm tests/unit
-node --test tests/unit/test_network_layout.cjs
 python -m build
 ```
 
-Offline tests cover the claim loop with fake providers, stances, protocol errors, interruption, budgets, data integrity, deduplication, reference export and layout. CI builds and installs the wheel as well.
+Offline tests cover the claim loop with fake providers, stances, protocol errors, interruption, budgets, data integrity, deduplication, reference and Obsidian export. CI builds and installs the wheel as well.
 
 ## Limits
 

@@ -17,4 +17,4 @@ Validate task input with `ResearchRequest` (protocol 2, claims only); keep new c
 Keep LLM prompts, including the per-stance goals and revision strategies, in `bookworm/llm/prompts.py`. The claim loop lives in `pipeline/claims.py`; reuse `pipeline/` and `sources/`. The abstract judge must stay stance-blind.
 Preserve one-line JSON stdout on success, partial completion and invalid input. Keep progress on stderr and credentials out of responses/traces.
 Use atomic writes for recoverable state and never prune old runs implicitly.
-Before publishing run Python tests, Ruff, Node layout tests and a wheel build/install smoke test. Offline tests must not call live APIs.
+Before publishing run Python tests, Ruff and a wheel build/install smoke test. Offline tests must not call live APIs.

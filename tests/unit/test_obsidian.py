@@ -1,12 +1,9 @@
 import json
-import shutil
 
-import pytest
 import yaml
 
 from bookworm.models import EdgeRelation, Paper, Prisma
-from bookworm.obsidian import (BASE, CANVAS, NOTES_MARKER, OVERVIEW, RELATION_COLORS, export_vault,
-                                 graph_color_groups, network_positions, note_names, separate_bounds)
+from bookworm.obsidian import BASE, NOTES_MARKER, OVERVIEW, export_vault, graph_color_groups, note_names
 from bookworm.store import CorpusStore
 
 
@@ -46,70 +43,8 @@ def test_vault_layout_and_properties(small_corpus, tmp_path):
     assert all(v["type"] == "table" and "file.name" in v["order"] for v in base["views"])
 
     overview = (out / OVERVIEW).read_text(encoding="utf-8")
-    assert "```mermaid" in overview and "[[Bookworm/run1/引用图谱.canvas]]" in overview
-
-
-def _disjoint(a, b, gap=0):
-    return (a["x"] + a["width"] + gap <= b["x"] or b["x"] + b["width"] + gap <= a["x"]
-            or a["y"] + a["height"] + gap <= b["y"] or b["y"] + b["height"] + gap <= a["y"])
-
-
-def _check_canvas(c, path):
-    canvas = json.loads(path.read_text(encoding="utf-8"))
-    nodes = {n["id"]: n for n in canvas["nodes"]}
-    assert len(nodes) == len(canvas["nodes"])  # unique ids
-    for n in canvas["nodes"]:
-        assert {"id", "type", "x", "y", "width", "height"} <= n.keys()
-        assert all(isinstance(n[k], int) for k in ("x", "y", "width", "height"))
-    cards = [n for n in canvas["nodes"] if n["type"] == "text" and "[[" in n["text"]]
-    assert len(cards) == len(c.papers)
-    assert all(_disjoint(a, b) for i, a in enumerate(cards) for b in cards[i + 1:])
-    legend = next(n for n in canvas["nodes"] if n["type"] == "group")
-    assert legend["label"] == "图例" and canvas["nodes"].index(legend) == 0  # groups render beneath cards
-    assert all(_disjoint(legend, card) for card in cards)
-    assert len(canvas["edges"]) == len(c.edges)
-    opposite = {"left": "right", "right": "left", "top": "bottom", "bottom": "top"}
-    for ed in canvas["edges"]:
-        src, dst = nodes[ed["fromNode"]], nodes[ed["toNode"]]
-        assert ed["toEnd"] == "arrow" and opposite[ed["fromSide"]] == ed["toSide"]
-        # Edges leave from the side facing the other card
-        if ed["fromSide"] == "right":
-            assert src["x"] <= dst["x"]
-        elif ed["fromSide"] == "bottom":
-            assert src["y"] <= dst["y"]
-    labeled = [ed for ed in canvas["edges"] if "label" in ed]
-    assert len(labeled) == 1 and labeled[0]["label"] == "扩展/改进" and labeled[0]["color"] == RELATION_COLORS["extends"]
-    return canvas
-
-
-@pytest.mark.skipif(not shutil.which("node"), reason="Node.js not installed")
-def test_canvas_uses_renderer_network_layout(small_corpus, tmp_path):
-    c = _corpus(small_corpus)
-    rep = export_vault(c, tmp_path / "a")
-    assert rep.canvas_layout == "fcose"
-    canvas = _check_canvas(c, tmp_path / "a" / CANVAS)
-    # Seeded layout: re-exporting the same corpus gives the same Canvas
-    export_vault(c, tmp_path / "b")
-    assert json.loads((tmp_path / "b" / CANVAS).read_text(encoding="utf-8")) == canvas
-    # Years only appear in labels: changing them does not move any card
-    shifted = c.model_copy(deep=True)
-    for p in shifted.papers:
-        p.year = None
-    assert network_positions(shifted) == network_positions(c)
-
-
-def test_canvas_falls_back_to_spring_layout_without_node(small_corpus, tmp_path, monkeypatch):
-    monkeypatch.setattr("bookworm.obsidian.shutil.which", lambda _: None)
-    c = _corpus(small_corpus)
-    rep = export_vault(c, tmp_path)
-    assert rep.canvas_layout == "spring"
-    _check_canvas(c, tmp_path / CANVAS)
-
-
-def test_separate_bounds_handles_coincident_and_overlapping_cards():
-    pos = separate_bounds({"a": (0, 0), "b": (0, 0), "c": (10, 5)}, 320, 150, 40)
-    boxes = [{"x": x - 160, "y": y - 75, "width": 320, "height": 150} for x, y in pos.values()]
-    assert all(_disjoint(a, b, gap=39) for i, a in enumerate(boxes) for b in boxes[i + 1:])
+    assert "```mermaid" in overview and "Graph view" in overview
+    assert not (out / "引用图谱.canvas").exists()  # the citation Canvas and its layout were removed
 
 
 def test_graph_view_colour_groups_merge_into_existing_settings(small_corpus, tmp_path):
