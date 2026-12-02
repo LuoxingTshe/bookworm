@@ -160,13 +160,35 @@ def test_wos_query_fixup_and_helpers():
 
 
 def test_keyword_coercion_and_query_building():
-    kw = coerce_keywords({"facets": [{"concept": "point cloud*", "terms": ["LiDAR", "point cloud*", '"TLS"']},
+    kw = coerce_keywords({"facets": [{"concept": "point cloud*", "terms": ["point cloud*", "LiDAR", '"TLS"']},
                                      ["visibility", "viewshed"], {"terms": []}], "keywords": "3D visibility"}, CLAIM)
     assert [f.terms for f in kw.facets] == [["point cloud*", "LiDAR", "TLS"], ["visibility", "viewshed"]]
     wos, oa = build_claim_queries(kw, (2018, None))
     assert wos == ['(TS=(("point cloud*" OR "LiDAR" OR "TLS") AND ("visibility" OR "viewshed"))) AND PY=(2018-2100)']
     assert oa == ['("point cloud" OR "LiDAR" OR "TLS") AND ("visibility" OR "viewshed")', "3D visibility"]
     assert coerce_keywords({}, CLAIM).keywords == [CLAIM.text]
+    # A facet without terms falls back to its concept; a short concept missing from the terms is searched too
+    assert coerce_keywords({"facets": [{"concept": "viewshed"}]}, CLAIM).facets[0].terms == ["viewshed"]
+    assert coerce_keywords({"facets": [{"concept": "viewshed", "terms": ["isovist"]}]}, CLAIM).facets[0].terms == \
+        ["viewshed", "isovist"]
+
+
+def test_concept_label_is_not_searched_and_openalex_gets_no_wildcards():
+    # Live run 2026-12-02: the label "counter-evidence or competing predictors" was searched as an exact phrase,
+    # and OpenAlex answered 400 to "weak* correlation" (wildcards are not allowed inside quoted phrases)
+    kw = coerce_keywords({"facets": [
+        {"concept": "space syntax", "terms": ["space syntax", "axial integration"]},
+        {"concept": "counter-evidence or competing predictors",
+         "terms": ["limitation*", "weak* correlation", "no significant", "fail?"]}],
+        "keywords": ["space syntax limitation*", "weak* correlation"]}, CLAIM)
+    assert kw.facets[1].concept == "counter-evidence or competing predictors"
+    assert all("counter-evidence" not in t for f in kw.facets for t in f.terms)
+    wos, oa = build_claim_queries(kw, (None, None))
+    assert '"weak* correlation"' in wos[0] and '"limitation*"' in wos[0]  # WoS supports truncation
+    assert oa == ['("space syntax" OR "axial integration") AND '
+                  '("limitation" OR "weak correlation" OR "no significant" OR "fail")',
+                  "space syntax limitation weak correlation"]
+    assert not any(ch in q for q in oa for ch in "*?")
 
 
 # ---------- input ----------

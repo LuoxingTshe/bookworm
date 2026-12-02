@@ -8,7 +8,8 @@ import respx
 from bookworm.llm.deepseek import parse_json
 from bookworm.pipeline.seeds import classify
 from bookworm.sources.cache import Cache
-from bookworm.sources.openalex import title_similarity, to_paper
+from bookworm.sources import openalex
+from bookworm.sources.openalex import OpenAlexClient, title_similarity, to_paper
 from bookworm.sources.wos import WosBudgetExceeded, WosClient, WosQueryError
 
 FIX = Path(__file__).parent / "fixtures"
@@ -113,3 +114,34 @@ def test_wos_skips_seen_hits(settings):
     total, papers = WosClient(settings).search_all("TS=(x)", max_results=20, seen=seen, max_pages=3)
     assert [p.doi for p in papers] == [f"10.1/w{i}" for i in range(40, 60)]
     assert route.call_count == 2 and "10.1/w59" in seen
+
+
+OA_URL = "https://api.openalex.org/works"
+
+
+@respx.mock
+def test_openalex_retries_rate_limited_boolean_search(settings, monkeypatch):
+    slept = []
+    monkeypatch.setattr(openalex.time, "sleep", slept.append)
+    route = respx.get(OA_URL).mock(side_effect=[
+        httpx.Response(429, headers={"Retry-After": "1"}, json={"error": "Rate limit exceeded"}),
+        httpx.Response(429, json={"error": "Rate limit exceeded"}),
+        httpx.Response(200, json={"results": [{"id": "https://openalex.org/W1", "title": "T"}]}),
+    ])
+    oa = OpenAlexClient(settings)
+    papers = oa.search('("a" OR "b") AND ("c" OR "d" OR "e" OR "f")')
+    assert [p.id for p in papers] == ["W1"] and route.call_count == 3
+    assert slept == [1.0, 3.0] and oa.tracer.usage.openalex_requests == 3
+
+
+@respx.mock
+def test_openalex_gives_up_after_retries_and_keeps_other_errors(settings, monkeypatch):
+    monkeypatch.setattr(openalex.time, "sleep", lambda s: None)
+    respx.get(OA_URL).mock(return_value=httpx.Response(429, json={}))
+    with pytest.raises(httpx.HTTPStatusError):
+        OpenAlexClient(settings).search("x")
+    respx.get(OA_URL).mock(return_value=httpx.Response(400, json={}))
+    oa = OpenAlexClient(settings)
+    with pytest.raises(httpx.HTTPStatusError):
+        oa.search("y")
+    assert oa.tracer.usage.openalex_requests == 1  # a 400 is not retried

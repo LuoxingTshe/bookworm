@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import time
 from difflib import SequenceMatcher
 
 import httpx
@@ -19,6 +20,15 @@ FIELDS = [
     "abstract_inverted_index", "cited_by_count", "referenced_works", "keywords", "type", "is_retracted",
 ]
 BATCH = 50
+RATE_LIMIT_RETRIES = 3
+
+
+def _retry_delay(response: httpx.Response, attempt: int) -> float:
+    try:
+        delay = float(response.headers.get("Retry-After", ""))
+    except ValueError:
+        delay = 1.5 * (attempt + 1)
+    return max(0.0, min(delay, 30.0))
 
 
 class OpenAlexClient:
@@ -40,15 +50,21 @@ class OpenAlexClient:
         if (hit := self.cache.get(key)) is not None:
             return hit
         from ..errors import BudgetError
-        if self.tracer.usage.openalex_requests >= self.max_requests:
-            raise BudgetError(f"OpenAlex request budget exhausted ({self.max_requests})")
-        self.tracer.usage.openalex_requests += 1
         params = {"per-page": per_page}
         if self.settings.openalex_email:
             params["mailto"] = self.settings.openalex_email
         if self.settings.openalex_api_key:
             params["api_key"] = self.settings.openalex_api_key
-        response = self.http.get(httpx.URL(url).copy_merge_params(params))
+        for attempt in range(RATE_LIMIT_RETRIES + 1):
+            if self.tracer.usage.openalex_requests >= self.max_requests:
+                raise BudgetError(f"OpenAlex request budget exhausted ({self.max_requests})")
+            self.tracer.usage.openalex_requests += 1
+            response = self.http.get(httpx.URL(url).copy_merge_params(params))
+            # Boolean searches with many operators are limited to ~1/s without an API key: wait and retry
+            if response.status_code != 429 or attempt == RATE_LIMIT_RETRIES:
+                break
+            self.tracer.log("openalex", url=url, status=429, retry=attempt + 1)
+            time.sleep(_retry_delay(response, attempt))
         response.raise_for_status()
         rows = response.json()["results"]
         self.tracer.log("openalex", url=url, n=len(rows))

@@ -174,16 +174,22 @@ def coerce_keywords(data: dict, claim: Claim) -> ClaimKeywords:
     facets = []
     for f in data.get("facets") or []:
         if isinstance(f, dict):
-            ts = terms([f.get("concept"), *(f.get("terms") or [])] if f.get("concept") else f.get("terms"))
+            concept = terms(f.get("concept"))
+            # A descriptive concept ("counter-evidence or competing predictors") is a label, not a phrase any
+            # abstract contains: it is searched only when the facet has no terms of its own.
+            own = terms(f.get("terms"))
+            ts = terms(concept + own) if concept and _searchable_concept(concept[0]) else own or concept
+            label = (concept or ts or [""])[0]
         elif isinstance(f, (list, str)):
             ts = terms(f)
+            label = ts[0] if ts else ""
         else:
             ts = []
         if ts:
-            facets.append(KeywordFacet(concept=ts[0], terms=ts[:6]))
+            facets.append(KeywordFacet(concept=label, terms=ts[:6]))
     keywords = terms(data.get("keywords"))
     if not keywords:
-        keywords = [f.concept.rstrip("*") for f in facets]
+        keywords = [_oa_term(f.terms[0]) for f in facets]
     if not keywords and not facets:
         keywords = [claim.text]  # last resort: a plain relevance search on the claim itself
     return ClaimKeywords(facets=facets[:4], keywords=keywords[:10], rationale=str(data.get("rationale") or ""))
@@ -227,16 +233,34 @@ def revise_keywords(claim: Claim, rounds: list[ClaimRound], judged: dict[str, tu
 
 
 # ---------- queries ----------
+def _searchable_concept(concept: str) -> bool:
+    """A short term ("space syntax") rather than a description joined by or/and/vs."""
+    words = concept.lower().split()
+    return len(words) <= 4 and not {"or", "and", "vs", "vs.", "versus", "/"} & set(words) and "/" not in concept
+
+
+def _oa_term(term: str) -> str:
+    """OpenAlex rejects wildcards inside quoted phrases ("weak* correlation" is a 400) and stems words itself,
+    so every * and ? is dropped; WoS keeps them."""
+    return re.sub(r"\s+", " ", re.sub(r"[*?]", " ", term)).strip()
+
+
 def build_claim_queries(kw: ClaimKeywords, years: tuple[int | None, int | None]) -> tuple[list[str], list[str]]:
     """(WoS queries, OpenAlex queries) built deterministically from the LLM's facets and keywords."""
     wos, oa = [], []
     if kw.facets:
         groups = ["(" + " OR ".join(f'"{t}"' for t in f.terms) + ")" for f in kw.facets]
         wos.append(query.ensure_year_clause(query.strip_acronym_truncation("TS=(" + " AND ".join(groups) + ")"), years))
-        oa.append(" AND ".join(
-            "(" + " OR ".join(f'"{t.rstrip("*")}"' for t in f.terms) + ")" for f in kw.facets))
-    if kw.keywords:
-        oa.append(" ".join(k.rstrip("*") for k in kw.keywords[:6]))
+        oa_groups = []
+        for f in kw.facets:
+            ts = list(dict.fromkeys(t for t in map(_oa_term, f.terms) if t))
+            if ts:
+                oa_groups.append("(" + " OR ".join(f'"{t}"' for t in ts) + ")")
+        if oa_groups:
+            oa.append(" AND ".join(oa_groups))
+    plain = " ".join(t for t in map(_oa_term, kw.keywords[:6]) if t)
+    if plain:
+        oa.append(plain)
     return wos, list(dict.fromkeys(oa))
 
 
@@ -272,7 +296,8 @@ def search_round(kw: ClaimKeywords, params: ClaimParams, llm: LLM, oa: OpenAlexC
         except BudgetError:
             raise
         except Exception as exc:  # noqa: BLE001 - one failed query must not end the round
-            warnings.append(f"OpenAlex query failed: {q} ({type(exc).__name__})")
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            warnings.append(f"OpenAlex query failed: {q} ({type(exc).__name__}{f' {status}' if status else ''})")
     if not executed:
         raise UpstreamError("No claim search query completed; check network and API configuration")
     unique: dict[str, Paper] = {}
