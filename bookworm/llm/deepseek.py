@@ -1,4 +1,4 @@
-"""DeepSeek client (OpenAI-compatible): JSON output, tool calling, retries, token accounting."""
+"""DeepSeek client (OpenAI-compatible): JSON output, retries, token accounting."""
 
 from __future__ import annotations
 
@@ -22,8 +22,6 @@ class LLM(Protocol):
     """Interface the pipeline depends on; tests can inject a fake implementation."""
 
     def chat_json(self, system: str, user: str, *, purpose: str = "") -> dict: ...
-
-    def chat_tools(self, messages: list[dict], tools: list[dict]) -> Any: ...
 
 
 class DeepSeek:
@@ -79,10 +77,6 @@ class DeepSeek:
                     {"role": "user", "content": P.JSON_RETRY},
                 ]
         raise AssertionError("unreachable")
-
-    def chat_tools(self, messages: list[dict], tools: list[dict]):
-        """Returns the assistant message object (with .content / .tool_calls)."""
-        return self._complete("agent", messages=messages, tools=tools, tool_choice="auto").choices[0].message
 
 
 def parse_json(text: str) -> dict:

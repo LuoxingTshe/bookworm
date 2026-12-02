@@ -24,7 +24,7 @@ def corpus(directory):
 
 def finished(s, name, **options):
     folder = s.scib_corpora_dir / name
-    with RetrievalRun(s, folder, kind='build', **options) as run:
+    with RetrievalRun(s, folder, kind='claim', **options) as run:
         run.complete([corpus(folder)])
     return folder
 
@@ -53,7 +53,7 @@ def test_failure_and_interrupt_preserve_previous_result_and_cache(tmp_path, erro
     s = settings(tmp_path); old = finished(s, 'old')
     target = s.scib_corpora_dir / 'failed'
     with pytest.raises(type(error)):
-        with RetrievalRun(s, target, kind='build') as run:
+        with RetrievalRun(s, target, kind='claim') as run:
             cache = run.cache(Cache(s.scib_cache_dir / 'http.sqlite'))
             cache.set('key', 'retained')
             corpus(target)  # even a saved corpus must not trigger cleanup before export succeeds
@@ -68,14 +68,14 @@ def test_failure_and_interrupt_preserve_previous_result_and_cache(tmp_path, erro
 def test_validation_and_keep_options(tmp_path):
     s = settings(tmp_path); old = finished(s, 'old')
     folder = s.scib_corpora_dir / 'kept'
-    with RetrievalRun(s, folder, kind='build', keep_history=True, keep_cache=True) as run:
+    with RetrievalRun(s, folder, kind='claim', keep_history=True, keep_cache=True) as run:
         cache = run.cache(Cache(folder / 'http.sqlite')); cache.set('k', 'v')
         run.complete([corpus(folder)])
     assert old.exists()
     cache = Cache(folder / 'http.sqlite'); assert cache.get('k') == 'v'; cache.close()
     bad = s.scib_corpora_dir / 'bad'
     with pytest.raises(ValueError):
-        with RetrievalRun(s, bad, kind='build') as run:
+        with RetrievalRun(s, bad, kind='claim') as run:
             (bad / 'corpus.json').write_text('not json')
             run.complete([bad / 'corpus.json'])
     assert old.exists() and folder.exists()
@@ -83,14 +83,14 @@ def test_validation_and_keep_options(tmp_path):
 
 def test_custom_output_does_not_prune_managed_root_and_lock_blocks_concurrent_runs(tmp_path):
     s = settings(tmp_path); old = finished(s, 'old')
-    with RetrievalRun(s, tmp_path / 'custom', kind='build') as run:
+    with RetrievalRun(s, tmp_path / 'custom', kind='claim') as run:
         with pytest.raises(RuntimeError, match='Another retrieval'):
-            with RetrievalRun(s, s.scib_corpora_dir / 'concurrent', kind='build'):
+            with RetrievalRun(s, s.scib_corpora_dir / 'concurrent', kind='claim'):
                 pytest.fail('must not enter')
         run.complete([corpus(tmp_path / 'custom')])
     assert old.exists()
     with pytest.raises(ValueError, match='empty directory'):
-        with RetrievalRun(s, old, kind='build'):
+        with RetrievalRun(s, old, kind='claim'):
             pytest.fail('must not overwrite a completed result')
     assert json.loads((old / MARKER).read_text())['status'] == 'completed'
 
@@ -106,7 +106,7 @@ def fake_clients(monkeypatch, s):
     monkeypatch.setattr(service, 'make_clients', clients)
 
 
-def test_build_cli_cleanup_waits_for_obsidian_and_keeps_complete_output(tmp_path, monkeypatch):
+def test_run_cli_cleanup_waits_for_obsidian_and_keeps_complete_output(tmp_path, monkeypatch):
     s = settings(tmp_path); old = finished(s, 'old'); fake_clients(monkeypatch, s)
     runner = CliRunner(); out = s.scib_corpora_dir / 'new' / 'corpus.json'
     def export(*args, **kwargs):
@@ -115,34 +115,17 @@ def test_build_cli_cleanup_waits_for_obsidian_and_keeps_complete_output(tmp_path
         (out.parent / 'obsidian' / '总览.md').write_text('complete export')
         return service.ObsidianInfo(dir=str(out.parent / 'obsidian'), overview='', vault_root='')
     monkeypatch.setattr(service, 'write_obsidian', export)
-    result = runner.invoke(cli.app, ['build', 'graph', '--source', 'openalex', '--out', str(out)])
+    result = runner.invoke(cli.app, ['run', 'GNNs dock molecules', '--source', 'openalex', '--obsidian',
+                                     '--clear-cache', '--out', str(out)])
     assert result.exit_code == 0, result.output
     assert old.exists() and (out.parent / 'obsidian' / '总览.md').exists()
     cache = Cache(s.scib_cache_dir / 'http.sqlite'); assert cache.get('sentinel') is None; cache.close()
     def failing_export(*args, **kwargs):
         raise OSError('export failed')
     monkeypatch.setattr(service, 'write_obsidian', failing_export)
-    result = runner.invoke(cli.app, ['build', 'graph', '--source', 'openalex', '--out', str(s.scib_corpora_dir / 'bad' / 'corpus.json')])
+    result = runner.invoke(cli.app, ['run', 'GNNs dock molecules', '--source', 'openalex', '--obsidian',
+                                     '--out', str(s.scib_corpora_dir / 'bad' / 'corpus.json')])
     assert result.exit_code != 0 and out.exists()
-
-
-def test_agent_continuation_uses_new_directory_and_unfinished_agent_does_not_prune(tmp_path, monkeypatch):
-    from bookworm.agent import loop
-    s = settings(tmp_path); old = finished(s, 'old'); fake_clients(monkeypatch, s)
-    before = (old / 'corpus.json').read_bytes()
-    runner = CliRunner()
-    monkeypatch.setattr(loop, 'run_agent', lambda *args, **kwargs: None)
-    result = runner.invoke(cli.app, ['agent', 'graph', '--corpus', str(old / 'corpus.json'), '--no-obsidian'])
-    assert result.exit_code == 3, result.output
-    assert (old / 'corpus.json').read_bytes() == before
-    def finish(ctx, *args, **kwargs):
-        ctx.finished = True
-    monkeypatch.setattr(loop, 'run_agent', finish)
-    result = runner.invoke(cli.app, ['agent', 'graph', '--corpus', str(old / 'corpus.json'), '--no-obsidian'])
-    assert result.exit_code == 0, result.output
-    assert old.exists()
-    complete = [p for p in s.scib_corpora_dir.glob('*/'+MARKER) if json.loads(p.read_text())['status']=='completed']
-    assert len(complete) == 2
 
 
 def test_invalid_or_linked_ownership_marker_is_never_pruned(tmp_path):

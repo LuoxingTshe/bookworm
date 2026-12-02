@@ -48,3 +48,21 @@ class UpstreamError(BookwormError, RuntimeError):
     exit_code = 69
 
 
+class NoCitableLiteratureError(BookwormError, RuntimeError):
+    """Claim-driven retrieval exhausted its keyword revisions without finding an abstract that supports the claim."""
+
+    code = "no_citable_literature"
+    exit_code = 4
+    MESSAGE = "无法检索到可引用文献"
+
+    def __init__(self, claim_ids: list[str] | str | None = None, rounds: int | None = None):
+        self.claim_ids = [claim_ids] if isinstance(claim_ids, str) else list(claim_ids or [])
+        self.rounds = rounds
+        detail = []
+        if self.claim_ids:
+            detail.append("claim " + ", ".join(self.claim_ids))
+        if rounds is not None:
+            detail.append(f"{rounds} 轮关键词修订后")
+        super().__init__(self.MESSAGE + (f"（{'；'.join(detail)}）" if detail else ""))
+
+

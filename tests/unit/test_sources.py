@@ -6,7 +6,6 @@ import pytest
 import respx
 
 from bookworm.llm.deepseek import parse_json
-from bookworm.pipeline.intent import coerce_intent
 from bookworm.pipeline.seeds import classify
 from bookworm.sources.cache import Cache
 from bookworm.sources.openalex import title_similarity, to_paper
@@ -92,12 +91,6 @@ def test_parse_json_tolerant():
     assert parse_json('Sure! {"a": 2} hope this helps') == {"a": 2}
     with pytest.raises(ValueError):
         parse_json("no json here")
-
-
-def test_coerce_intent_tolerates_bad_types():
-    it = coerce_intent({"keywords_en": "single", "year_range": ["2018", None], "synonyms": [1]}, "fallback")
-    assert it.topic == "fallback" and it.keywords_en == ["single"]
-    assert it.year_range == (2018, None) and it.synonyms == {}
 
 
 @respx.mock

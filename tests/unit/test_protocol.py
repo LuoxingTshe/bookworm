@@ -7,17 +7,13 @@ import pytest
 from typer.testing import CliRunner
 
 from bookworm import cli, service
-from bookworm.agent.loop import run_agent
-from bookworm.agent.tools import AgentContext, dispatch
 from bookworm.config import Settings, configure, get_settings
 from bookworm.errors import BudgetError
-from bookworm.models import Corpus, ResearchIntent, Relevance
-from bookworm.requests import ResearchRequest
+from bookworm.models import Corpus
 from bookworm.sources.cache import Cache
 from bookworm.sources.openalex import OpenAlexClient
-from bookworm.store import CorpusStore
 from bookworm.trace import Tracer
-from conftest import FakeLLM, FakeOA, tool_msg
+from conftest import FakeLLM, FakeOA
 
 runner = CliRunner()
 
@@ -45,97 +41,69 @@ def output(args, *, code=0, input=None):
 
 @pytest.mark.parametrize('args', [
     ['--json', 'bogus'], ['--json', 'run'], ['--json', 'run', 'x', '--bad'],
-    ['--json', 'run', 'x', '--max-papers', '-1'], ['--json', 'run', 'x', '--years', '2026-2020'],
-    ['--json', 'build', 'x', '--source', 'invalid'], ['--json', 'stats', '/nonexistent/bookworm.json'],
-    ['--json', 'run', 'x', '--mode', 'invalid'], ['--json', 'run', 'x', '--years', '0000'],
+    ['--json', 'run', 'x', '--max-per-claim', '-1'], ['--json', 'run', 'x', '--years', '2026-2020'],
+    ['--json', 'run', 'x', '--source', 'invalid'], ['--json', 'stats', '/nonexistent/bookworm.json'],
+    ['--json', 'run', 'x', '--max-rounds', '0'], ['--json', 'run', 'x', '--years', '0000'],
 ])
 def test_every_invalid_cli_request_is_one_json(args):
     data = output(args, code=2)
     assert data['ok'] is False and data['error']['code'] == 'invalid_input'
 
 
-@pytest.mark.parametrize('raw', ['{', '[]', '{"prompt":"x","max_steps":0}',
-                                  '{"prompt":"x","unknown":1}', '{"prompt":"   "}',
-                                  '{"prompt":"x","years":[2026,2020]}'])
+@pytest.mark.parametrize('raw', ['{', '[]', '{"claims":["x"],"max_rounds":0}',
+                                  '{"claims":["x"],"unknown":1}', '{"claims":["   "]}', '{"claims":[]}',
+                                  '{"claims":["x"],"years":[2026,2020]}', '{"prompt":"x"}'])
 def test_task_rejects_bad_input_before_creating_a_run(local, raw):
     data = output(['task'], code=2, input=raw)
     assert not data['ok'] and not local.scib_corpora_dir.exists()
 
 
 def test_task_runs_real_orchestration_and_exports(local, monkeypatch):
-    install_fakes(monkeypatch, FakeLLM(tool_script=[
-        tool_msg(('search_openalex', '{"query":"molecular"}')),
-        tool_msg(('screen', '{"ids":["W6","W7","W8"]}')),
-        tool_msg(('add_to_corpus', '{"ids":["W6","W7","W8"]}')),
-        tool_msg(('finish', '{"summary":"Three relevant papers"}')),
-    ]))
-    result = output(['--quiet', 'task'], input=json.dumps({'prompt':'molecular graphs', 'years':[2022,2024]}))
+    install_fakes(monkeypatch)
+    result = output(['--quiet', 'task'], input=json.dumps({'claims': ['GNNs dock molecules'], 'years': [2022, 2024]}))
     assert result['complete'] and result['source'] == 'openalex'
-    assert result['summary']['n_papers'] == 3 and result['summary']['n_edges'] == 2
-    assert result['command'] == 'task'
+    assert result['summary']['n_papers'] == 1 and result['command'] == 'task'
     for path in result['outputs'].values():
         assert Path(path).is_absolute() and Path(path).is_file()
     assert json.loads(Path(result['outputs']['result']).read_text()) == result
-    assert json.loads(Path(result['outputs']['request']).read_text())['mode'] == 'agent'
+    assert json.loads(Path(result['outputs']['request']).read_text())['claims'][0]['stance'] == 'support'
 
 
-def test_pipeline_entry_point_and_source_auto(local, monkeypatch):
-    install_fakes(monkeypatch)
-    result = output(['--json', '-q', 'run', 'graph neural networks', '--mode', 'pipeline'])
-    assert result['complete'] and result['summary']['n_papers'] > 0
-    assert result['source'] == 'openalex' and 'bibtex' in result['outputs']
-
-
-def test_continuation_preserves_input_and_refreshes_intent_and_budget(local, monkeypatch, tmp_path):
-    old = Corpus()
-    old.meta.usage.deepseek_prompt_tokens = 999999
-    old.meta.intent = ResearchIntent(topic='old', year_range=(2010,2020))
-    path = tmp_path/'old.json'; path.write_text(old.model_dump_json())
-    before = path.read_bytes()
-    install_fakes(monkeypatch)
-    result = service.run(ResearchRequest(prompt='new molecular graphs', corpus=path, years=(2022,2024), max_tokens=100))
-    assert result.complete and result.usage.deepseek_prompt_tokens == 0
-    new = service.load_corpus(Path(result.corpus))
-    assert new.meta.intent.year_range == (2022,2024)
-    assert new.meta.params['previous_runs'][0]['usage']['deepseek_prompt_tokens'] == 999999
-    assert path.read_bytes() == before
-
-
-def test_interrupted_agent_returns_recoverable_result(local, monkeypatch):
+def test_interrupted_run_returns_recoverable_result(local, monkeypatch):
     class Interrupted(FakeLLM):
-        def chat_tools(self, *args):
-            raise KeyboardInterrupt
+        def chat_json(self, system, user, *, purpose=''):
+            if purpose == 'claim_judge':
+                raise KeyboardInterrupt
+            return super().chat_json(system, user, purpose=purpose)
     install_fakes(monkeypatch, Interrupted())
-    result = output(['--json', '-q', 'run', 'graph', '--seed', 'W5'], code=130)
+    result = output(['--json', '-q', 'run', 'GNNs dock molecules'], code=130)
     assert not result['complete'] and result['stop_reason'] == 'interrupted'
-    assert result['summary']['n_seeds'] == 1
     assert Path(result['outputs']['checkpoint']).exists()
     assert service.load_corpus(Path(result['corpus'])).meta.complete is False
 
 
-def test_pipeline_upstream_failure_is_not_empty_success(local, monkeypatch):
+def test_upstream_failure_is_not_empty_success(local, monkeypatch):
     class Broken(FakeOA):
         def search(self, *args, **kwargs):
             raise httpx.ConnectError('https://upstream/?api_key=secret-value')
     monkeypatch.setattr(service, 'make_clients', lambda *args: (FakeLLM(), Broken(), None))
-    result = output(['--json', '-q', 'run', 'graph', '--mode', 'pipeline'], code=3)
+    result = output(['--json', '-q', 'run', 'GNNs dock molecules'], code=3)
     assert not result['complete'] and result['error']['code'] == 'upstream'
     assert 'secret-value' not in json.dumps(result)
     assert Path(result['outputs']['checkpoint']).is_file()
 
 
-def test_year_cap_and_finish_are_enforced_independently_of_model():
-    tracer = Tracer()
-    ctx = AgentContext(CorpusStore(), FakeLLM(), FakeOA(), None,
-                       ResearchIntent(topic='graph', year_range=(2023,2024)), tracer, max_papers=1)
-    for pid in ('W6','W7','W8'):
-        p = ctx.oa.by_id(pid); p.relevance = Relevance(score=9); ctx.remember([p])
-    response = json.loads(dispatch(ctx, 'add_to_corpus', '{"ids":["W6","W7","W8"]}'))
-    assert response['rejected_out_of_year'] == ['W6'] and response['rejected_corpus_full'] == ['W8']
-    assert [p.id for p in ctx.corpus.papers] == ['W7']
-    ctx.llm = FakeLLM([tool_msg(('finish', '{"summary":"done"}'), ('remove_from_corpus', '{"ids":["W7"]}'))])
-    run_agent(ctx, 'graph')
-    assert len(ctx.corpus) == 1 and ctx.finished
+def test_budget_stops_the_run_with_a_partial_result(local, monkeypatch):
+    class Hungry(FakeLLM):
+        def __init__(self):
+            super().__init__()
+            self.tracer = None
+
+        def chat_json(self, system, user, *, purpose=''):
+            raise BudgetError('Observed token budget exhausted (1)')
+    install_fakes(monkeypatch, Hungry())
+    result = output(['--json', '-q', 'run', 'GNNs dock molecules', '--max-tokens', '1'], code=3)
+    assert result['error']['code'] == 'budget' and result['claims'][0]['status'] == 'not_attempted'
 
 
 def test_openalex_query_timeout_budget_and_credentials_are_isolated(tmp_path):
@@ -201,7 +169,7 @@ def test_cli_restores_signal_handler(local, monkeypatch):
     import signal
     previous = signal.getsignal(signal.SIGTERM)
     install_fakes(monkeypatch)
-    output(['--json','-q','run','graph'])
+    output(['--json','-q','run','GNNs dock molecules'])
     assert signal.getsignal(signal.SIGTERM) == previous
 
 

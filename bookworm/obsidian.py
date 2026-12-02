@@ -1,7 +1,7 @@
 """Obsidian vault export: one note per paper + a Base (table views) + a Canvas (citation network) + an overview.
 
 Layout of the output folder (open it as a vault, or write it into an existing vault with vault_root):
-    总览.md            overview: need, intent, queries, PRISMA flow (mermaid), embedded Base, link to the Canvas
+    总览.md            overview: claims and their citable papers, queries, embedded Base, link to the Canvas
     文献库.base         Obsidian Bases table views over the paper notes' properties (Obsidian >= 1.9)
     引用图谱.canvas     JSON Canvas 1.0: fCoSE network layout (bookworm/layout/layout.cjs), edges
                        citing -> cited with relation labels/colours, plus a colour legend
@@ -505,6 +505,16 @@ def _overview(corpus: Corpus, indeg: Counter, link, prefix: str) -> str:
               f"- 文献表：[[{prefix}{BASE}]]（需要 Obsidian 1.9 及以上）", ""]
     if it:
         lines += ["## 研究意图", "", it.topic, ""] + [f"- {q}" for q in it.research_questions] + [""]
+    if m.claims:
+        lines += ["## Claims", ""]
+        for rep in m.claims:
+            mark = "✓" if rep.status == "found" else "✗"
+            stance = {"support": "支持", "oppose": "反对", "neutral": "中立"}[rep.claim.stance]
+            lines.append(f"- {mark} **{rep.claim.id}**［{stance}］{rep.claim.text}（{len(rep.rounds)} 轮）")
+            lines += [f"    - {link(pid)}" for pid in rep.citable if any(p.id == pid for p in corpus.papers)]
+            if rep.error:
+                lines.append(f"    - {rep.error}")
+        lines.append("")
     if m.queries:
         lines += ["## 检索式", ""] + [f"- `{q}`" for q in m.queries] + [""]
     if m.summary:

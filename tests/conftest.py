@@ -1,9 +1,8 @@
-"""Test doubles: a FakeLLM that answers deterministically by purpose, and a FakeOA backed by a small in-memory citation universe."""
+"""Test doubles: a FakeLLM that answers claim prompts deterministically, and a FakeOA backed by a small in-memory citation universe."""
 
 from __future__ import annotations
 
 import re
-from types import SimpleNamespace
 
 import pytest
 
@@ -11,55 +10,42 @@ from bookworm.config import Settings
 from bookworm.models import Corpus, Edge, Paper, Relevance
 from bookworm.sources.openalex import title_similarity
 
+OFF_TOPIC = {"facets": [{"concept": "medieval trade", "terms": ["trade route*"]}], "keywords": ["medieval trade"]}
+DOCKING = {"facets": [{"concept": "graph neural network", "terms": ["GNN*"]},
+                      {"concept": "molecular docking", "terms": ["docking"]}], "keywords": ["molecular docking"]}
+
 
 class FakeLLM:
-    def __init__(self, tool_script: list | None = None):
+    """Deterministic claim LLM.
+
+    claim_keywords / claim_revise answer from `keywords` (the last entry repeats). claim_judge gives each title the
+    verdict of the first matching (pattern, verdict, score) rule for its claim id in `verdicts` (default rules:
+    docking papers support the claim, other graph/molecule papers are partial, the rest unrelated).
+    """
+
+    DEFAULT_RULES = [(r"docking", "supports", 8), (r"graph|molecul", "partial", 5)]
+
+    def __init__(self, keywords=None, verdicts=None):
+        self.keywords = list(keywords or [DOCKING])
+        self.verdicts = verdicts or {}
         self.calls: list[str] = []
-        self.tool_script = list(tool_script or [])
+        self.prompts: list[str] = []
 
     def chat_json(self, system: str, user: str, *, purpose: str = "") -> dict:
         self.calls.append(purpose)
-        if purpose == "intent":
-            return {
-                "topic": "Graph neural networks for drug discovery",
-                "research_questions": ["How are GNNs used for molecular property prediction?"],
-                "core_concepts": ["graph neural network", "drug discovery"],
-                "keywords_en": ["graph neural network", "molecular property prediction", "drug discovery"],
-                "synonyms": {"graph neural network": ["GNN", "message passing neural network"]},
-                "exclude": [],
-                "year_range": [None, None],
-                "doc_types": [],
-                "language": "zh",
-            }
-        if purpose == "wos_query":
-            return {"queries": ['TS=("graph neural network*" AND drug*)', "TS=(GNN AND molecul*)"]}
-        if purpose == "wos_query_fix":
-            return {"query": 'TS=("graph neural network*")'}
-        if purpose == "screen":
+        self.prompts.append(user)
+        if purpose in ("claim_keywords", "claim_revise"):
+            return self.keywords.pop(0) if len(self.keywords) > 1 else self.keywords[0]
+        if purpose == "claim_judge":
+            rules = self.verdicts.get(re.search(r"Claim (\S+):", user).group(1), self.DEFAULT_RULES)
             out = []
             for pid, title in re.findall(r"- id: (\S+)\n  title: (.*)", user):
-                score = 8 if re.search(r"graph|molecul", title, re.I) else 2
-                out.append({"id": pid, "score": score, "reason": "fake"})
+                verdict, score = next(((v, sc) for pat, v, sc in rules if re.search(pat, title, re.I)), ("unrelated", 1))
+                out.append({"id": pid, "verdict": verdict, "score": score, "evidence": f"fake {verdict}"})
             return {"results": out}
-        if purpose == "relation":
-            n = len(re.findall(r"\[pair \d+\]", user))
-            return {"results": [{"pair": i, "label": "extends", "rationale": "fake"} for i in range(n)]}
+        if purpose == "wos_query_fix":
+            return {"query": 'TS=("graph neural network*")'}
         raise AssertionError(f"unexpected purpose {purpose}")
-
-    def chat_tools(self, messages, tools):
-        self.calls.append("agent")
-        if self.tool_script:
-            return self.tool_script.pop(0)
-        return tool_msg(("finish", '{"summary": "done"}'))
-
-
-def tool_msg(*calls: tuple[str, str], content: str = ""):
-    return SimpleNamespace(
-        content=content,
-        tool_calls=[
-            SimpleNamespace(id=f"call_{i}", function=SimpleNamespace(name=n, arguments=a)) for i, (n, a) in enumerate(calls)
-        ],
-    )
 
 
 def P(pid, title, year, refs=(), cited=10, doi=None, abstract=None) -> Paper:

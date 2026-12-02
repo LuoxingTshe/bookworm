@@ -28,7 +28,7 @@ from . import __release__, __version__, service
 from .config import configure
 from .errors import BookwormError, InputError
 from .diagnostics import describe_error
-from .requests import ResearchRequest
+from .requests import PROTOCOL_VERSION, ResearchRequest
 from typer.core import TyperGroup
 from .models import Usage
 
@@ -53,7 +53,7 @@ class ProtocolGroup(TyperGroup):
         except click.ClickException as exc:
             if machine:
                 command = next((arg for arg in args if arg in service.RESULT_MODELS), "cli")
-                typer.echo(json.dumps({"ok": False, "command": command, "protocol_version": "1",
+                typer.echo(json.dumps({"ok": False, "command": command, "protocol_version": PROTOCOL_VERSION,
                     "error": {"code": "invalid_input", "message": exc.format_message()}}, ensure_ascii=False))
             else:
                 exc.show()
@@ -70,7 +70,7 @@ class ProtocolGroup(TyperGroup):
 
 
 app = typer.Typer(cls=ProtocolGroup, add_completion=False,
-                  help="Bookworm 蠹: autonomous literature research and structured sub-agent tasks")
+                  help="Bookworm 蠹: find citable literature for claims, with a support / oppose / neutral stance")
 
 
 def _show_version(value: bool) -> None:
@@ -100,7 +100,7 @@ def options(
     configure(home)
     _mode.update(json=json_out or ctx.invoked_subcommand == "task", quiet=quiet)
     console = Console(stderr=_mode["json"])
-    if ctx.invoked_subcommand in ("build", "agent", "run", "task") and threading.current_thread() is threading.main_thread():
+    if ctx.invoked_subcommand in ("run", "task") and threading.current_thread() is threading.main_thread():
         signal.signal(signal.SIGTERM, _sigterm)
 
 
@@ -118,12 +118,20 @@ def _emit(result: service.Result) -> bool:
     return _mode["json"]
 
 
-def _fail(command: str, code: str, message: str, exit_code: int):
+def _fail(command: str, code: str, message: str, exit_code: int, saved: service.RunResult | None = None):
     if _mode["json"]:
-        typer.echo(json.dumps({"ok": False, "command": command, "protocol_version": "1", "error": {"code": code, "message": message}},
-                              ensure_ascii=False))
+        data = {"ok": False, "command": command, "protocol_version": PROTOCOL_VERSION, "error": {"code": code, "message": message}}
+        if saved is not None:  # the run was saved before the failure was raised: point the caller at it
+            data.update(run_dir=saved.run_dir, corpus=saved.corpus, outputs=saved.outputs,
+                        claims=[c.model_dump(mode="json") for c in saved.claims or []],
+                        usage=saved.usage.model_dump() if saved.usage else None)
+        typer.echo(json.dumps(data, ensure_ascii=False))
     else:
+        if saved is not None and saved.claims:
+            _print_claims(saved)
         console.print(f"[red]{message}[/]")
+        if saved is not None:
+            console.print(f"Run saved in {saved.run_dir}", markup=False)
     raise typer.Exit(exit_code)
 
 
@@ -134,7 +142,8 @@ def _task(command: str):
     except (typer.Exit, typer.Abort, click.ClickException):
         raise
     except BookwormError as e:
-        _fail(command, e.code, str(e), e.exit_code)
+        saved = getattr(e, "result", None)
+        _fail(command, e.code, str(e), e.exit_code, saved if isinstance(saved, service.RunResult) else None)
     except (Exception, KeyboardInterrupt) as exc:
         code, message, exit_code = describe_error(exc)
         _fail(command, code, message, exit_code)
@@ -179,11 +188,24 @@ def _print_usage(u: Usage) -> None:
     )
 
 
+def _print_claims(r: service.RunResult) -> None:
+    for c in r.claims or []:
+        mark = {"found": "[green]✓[/]", "failed": "[red]✗[/]"}.get(c.status, "[yellow]–[/]")
+        console.print(f"\n{mark} [bold]{c.id}[/] [{c.stance}] ({c.status}, {c.rounds} round(s)): {c.text}",
+                      highlight=False)
+        for b in c.citable:
+            author = f"{b.first_author} " if b.first_author else ""
+            console.print(f"    · {author}({b.year or 'n.d.'}) {b.title[:90]} [{b.verdict} {b.score:g}]", markup=False)
+            if b.evidence:
+                console.print(f"      {b.evidence}", markup=False, style="dim")
+        if c.error:
+            console.print(f"    {c.error}", markup=False, style="red")
+
+
 def _print_run(r: service.RunResult) -> None:
     from .store import CorpusStore
 
-    if r.summary.agent_summary and r.command == "agent":
-        console.print(f"\n[bold]Agent summary:[/] {r.summary.agent_summary}")
+    _print_claims(r)
     _print_stats(CorpusStore.load(Path(r.corpus)).finalize())
     if r.usage:
         _print_usage(r.usage)
@@ -199,107 +221,6 @@ def _print_run(r: service.RunResult) -> None:
 def schema():
     """Print the JSON Schema of every --json result (and of the error object)."""
     typer.echo(json.dumps(service.result_schemas(), ensure_ascii=False, indent=None if _mode["json"] else 2))
-
-
-@app.command()
-def intent(
-    prompt: str = typer.Argument(..., help="Natural-language research need"),
-    seed: list[str] = typer.Option([], "--seed", "-s", help="Seed paper: DOI / OpenAlex ID / WOS:UID / title; repeatable"),
-    years: Optional[str] = typer.Option(None, help="Year range, e.g. 2018-2025"),
-    source: str = typer.Option("auto", help="auto | wos | openalex: query source"),
-):
-    """Parse the research intent and generate candidate queries only (no search), for debugging prompts."""
-    with _task("intent"):
-        r = service.parse_intent(prompt, seed, _parse_years(years), source, log=_log)
-        if _emit(r):
-            return
-        console.print_json(r.intent.model_dump_json())
-        console.print(f"\n[bold]{source} queries:[/]")
-        for q in r.queries:
-            console.print(f"  · {q}")
-        _print_usage(r.usage)
-
-
-@app.command()
-def build(
-    max_tokens: int = typer.Option(100000, min=1, help="Observed token budget"),
-    prompt: str = typer.Argument(..., help="Natural-language research need (Chinese or English)"),
-    seed: list[str] = typer.Option([], "--seed", "-s", help="Seed paper: DOI / OpenAlex ID / WOS:UID / title; repeatable"),
-    seed_file: Optional[Path] = typer.Option(None, help="Seed file, one per line"),
-    years: Optional[str] = typer.Option(None, help="Year range, e.g. 2018-2025"),
-    source: str = typer.Option("auto", help="Primary source: auto | wos | openalex"),
-    tier: str = typer.Option("quick", help="Preset depth: quick | standard | deep (options below override it)"),
-    n_queries: Optional[int] = typer.Option(None, help="Number of WoS queries the LLM generates [tier]"),
-    query_branch: list[str] = typer.Option([], "--branch", help="Additional WoS recall branch: vegetation_tls, garden_syntax, garden_reviews, heritage_pointcloud; repeatable"),
-    per_query: Optional[int] = typer.Option(None, help="Max results per query [tier]"),
-    hops: Optional[int] = typer.Option(None, help="Max snowball hops; stops early on low yield [tier]"),
-    direction: str = typer.Option("both", help="Snowball direction: backward | forward | both"),
-    per_node: Optional[int] = typer.Option(None, help="Max references/citing works expanded per node [tier]"),
-    frontier: Optional[int] = typer.Option(None, help="Max frontier nodes per hop [tier]"),
-    prefilter: Optional[int] = typer.Option(None, help="Max candidates sent to LLM screening per round [tier]"),
-    threshold: Optional[float] = typer.Option(None, help="Relevance threshold 0-10 [default 6]"),
-    max_papers: Optional[int] = typer.Option(None, help="Max corpus size [tier]"),
-    min_hop_yield: Optional[float] = typer.Option(None, help="Stop snowballing when a hop's relevant share is below this [0.1]"),
-    gap_fill: bool = typer.Option(True, "--gap-fill/--no-gap-fill", help="Fetch works cited by many relevant papers but missing"),
-    gap_min_count: Optional[int] = typer.Option(None, help="Gap fill: min relevant papers citing a missing work [3]"),
-    keep_retracted: bool = typer.Option(False, "--keep-retracted", help="Keep papers OpenAlex marks as retracted"),
-    label_edges: bool = typer.Option(False, "--label-edges", help="Have the LLM label semantic dependencies on citation edges"),
-    obsidian: bool = typer.Option(True, "--obsidian/--no-obsidian", help="Also write the Obsidian vault output"),
-    out: Optional[Path] = typer.Option(None, help="Output corpus.json path (default artifacts/runs/<slug>-<time>/corpus.json)"),
-    keep_history: bool = typer.Option(False, "--keep-history", help="Keep earlier completed results"),
-    keep_cache: bool = typer.Option(False, "--keep-cache", help="Keep HTTP cache for repeat experiments"),
-    top: int = typer.Option(10, help="Papers listed in the --json summary"),
-):
-    """Run the full pipeline and build a corpus with citation relations."""
-    from .pipeline.build import TIERS, params_for_tier
-
-    if source not in ("auto", "wos", "openalex"):
-        raise typer.BadParameter("--source must be auto, wos or openalex")
-    if direction not in ("backward", "forward", "both"):
-        raise typer.BadParameter("--direction must be backward / forward / both")
-    if tier not in TIERS:
-        raise typer.BadParameter(f"--tier must be one of {', '.join(TIERS)}")
-    with _task("build"):
-        params = params_for_tier(
-            tier, prompt, seeds=service.collect_seeds(seed, seed_file), years=_parse_years(years), source=source,
-            n_queries=n_queries, query_branches=query_branch, per_query=per_query, hops=hops, direction=direction, per_node=per_node,
-            frontier_size=frontier, prefilter_keep=prefilter, threshold=threshold, max_papers=max_papers,
-            min_hop_yield=min_hop_yield, gap_fill=gap_fill, gap_min_count=gap_min_count,
-            exclude_retracted=not keep_retracted, label_edges=label_edges, max_tokens=max_tokens,
-        )
-        r = service.build(params, out=out, obsidian=obsidian, keep_history=keep_history, keep_cache=keep_cache,
-                          top=top, log=_log)
-        if not _emit(r):
-            _print_run(r)
-            _report_cleanup(r.cleanup)
-
-
-@app.command()
-def agent(
-    source: str = typer.Option("auto", help="auto | wos | openalex"),
-    prompt: str = typer.Argument(..., help="Natural-language research need"),
-    corpus: Optional[Path] = typer.Option(None, help="Continue extending an existing corpus.json"),
-    seed: list[str] = typer.Option([], "--seed", "-s", help="Seed paper (when starting fresh)"),
-    years: Optional[str] = typer.Option(None, help="Year range"),
-    threshold: float = typer.Option(6.0, help="Relevance threshold for adding to the corpus"),
-    max_papers: int = typer.Option(80, help="Hard cap on corpus size (add_to_corpus refuses beyond it)"),
-    max_steps: int = typer.Option(12, min=1, max=200, help="Max agent steps"),
-    max_tokens: int = typer.Option(100000, min=1, help="Observed token budget; in-flight calls may exceed it"),
-    label_edges: bool = typer.Option(False, "--label-edges"),
-    obsidian: bool = typer.Option(True, "--obsidian/--no-obsidian", help="Also update the Obsidian vault output"),
-    out: Optional[Path] = typer.Option(None, help="Output path (default: a new run directory, including when continuing --corpus)"),
-    keep_history: bool = typer.Option(False, "--keep-history", help="Keep earlier completed results"),
-    keep_cache: bool = typer.Option(False, "--keep-cache", help="Keep HTTP cache for repeat experiments"),
-    top: int = typer.Option(10, help="Papers listed in the --json summary"),
-):
-    """DeepSeek-driven tool-calling agent that explores and extends the corpus on its own."""
-    with _task("agent"):
-        r = service.extend(prompt, source=source, corpus=corpus, seeds=seed, years=_parse_years(years), threshold=threshold,
-                           max_papers=max_papers, max_steps=max_steps, max_tokens=max_tokens, label_edges=label_edges,
-                           obsidian=obsidian, out=out, keep_history=keep_history, keep_cache=keep_cache, top=top, log=_log)
-        if not _emit(r):
-            _print_run(r)
-            _report_cleanup(r.cleanup)
 
 
 @app.command()
@@ -460,47 +381,52 @@ def doctor(source: str = typer.Option("auto")):
 
 @app.command("run")
 def run_cmd(
-    prompt: str = typer.Argument(..., help="Research need in Chinese or English"),
-    mode: str = typer.Option("agent", help="agent: autonomous tool loop; pipeline: fixed retrieval stages"),
-    source: str = typer.Option("auto", help="auto | wos | openalex"),
-    tier: str = typer.Option("quick", help="quick | standard | deep"),
-    seed: list[str] = typer.Option([], "--seed", "-s"),
-    seed_file: Optional[Path] = typer.Option(None),
-    years: Optional[str] = typer.Option(None),
-    corpus: Optional[Path] = typer.Option(None, help="Continue a corpus or checkpoint in agent mode"),
+    claim: Optional[list[str]] = typer.Argument(None, help="Claim(s) needing a citable source"),
+    claims_file: Optional[Path] = typer.Option(None, "--file", "-f", help="Structured claims: JSON, or one claim per "
+                                               "line (Markdown bullets, 'C1:' ids, [支持]/[反对]/[中立] tags, "
+                                               "indented context and 'stance:' lines)"),
+    stance: str = typer.Option("support", help="Default stance for claims without a tag: support (支持) | "
+                               "oppose (反对) | neutral (中立)"),
+    prompt: Optional[str] = typer.Option(None, help="Optional overall research context recorded with the run"),
+    years: Optional[str] = typer.Option(None, help="Year range, e.g. 2018-2025"),
+    source: str = typer.Option("auto", help="auto | wos | openalex (WoS is searched together with OpenAlex)"),
+    tier: str = typer.Option("quick", help="quick | standard | deep: results read and abstracts judged per round"),
+    max_rounds: int = typer.Option(5, min=1, max=20, help="Keyword rounds per claim before giving up"),
+    max_per_claim: Optional[int] = typer.Option(None, min=1, max=100, help="Citable papers kept per claim [tier]"),
+    threshold: float = typer.Option(6, min=0, max=10, help="Minimum evidence score of a stance-matching verdict"),
+    max_tokens: int = typer.Option(100000, min=1, help="Observed token budget"),
+    obsidian: bool = typer.Option(False, "--obsidian/--no-obsidian", help="Also write the Obsidian vault output"),
     out: Optional[Path] = typer.Option(None, help="Output corpus.json in a new directory"),
-    max_papers: Optional[int] = typer.Option(None, min=1),
-    max_steps: int = typer.Option(12, min=1, max=200),
-    max_tokens: int = typer.Option(100000, min=1),
-    threshold: float = typer.Option(6, min=0, max=10),
-    obsidian: bool = typer.Option(False, "--obsidian/--no-obsidian"),
-    top: int = typer.Option(10, min=0, max=100),
+    keep_history: bool = typer.Option(False, "--keep-history", help="Keep earlier completed results"),
+    keep_cache: bool = typer.Option(True, "--keep-cache/--clear-cache", help="Keep the HTTP cache after success"),
+    top: int = typer.Option(10, min=0, max=100, help="Papers listed in the --json summary"),
 ):
-    """Research autonomously and save corpus, references, trace and a structured result."""
+    """Find citable literature for each claim: keywords -> WoS/OpenAlex -> abstract judgement -> stance-guided
+    keyword revision, up to --max-rounds; otherwise "无法检索到可引用文献"."""
     with _task("run"):
-        request = ResearchRequest(prompt=prompt, mode=mode, source=source, tier=tier,
-            seeds=service.collect_seeds(seed, seed_file), years=_parse_years(years), corpus=corpus, out=out,
-            max_papers=max_papers, max_steps=max_steps, max_tokens=max_tokens, threshold=threshold,
-            obsidian=obsidian, top=top)
-        result = service.run(request, log=_log)
+        claims = service.collect_claims(claim or [], claims_file, stance)
+        if not claims:
+            raise InputError("give at least one claim, or a claims file with --file")
+        request = ResearchRequest(claims=claims, stance=stance, prompt=prompt, source=source, tier=tier,
+                                  years=_parse_years(years), out=out, max_rounds=max_rounds,
+                                  max_per_claim=max_per_claim, max_tokens=max_tokens, threshold=threshold,
+                                  obsidian=obsidian, top=top)
+        result = service.run(request, keep_history=keep_history, keep_cache=keep_cache, log=_log)
         if not _emit(result):
             _print_run(result)
+            _report_cleanup(result.cleanup)
 
 
 @app.command("task")
 def task_cmd(request: str = typer.Argument("-", help="JSON request file, or - for stdin")):
     """Execute one JSON task; always emit one JSON result on stdout."""
     with _task("task"):
-        from .persistence import atomic_write
         try:
             raw = sys.stdin.read() if request == "-" else Path(request).read_text(encoding="utf-8")
             data = json.loads(raw)
         except json.JSONDecodeError:
             raise InputError("request must contain exactly one JSON object") from None
-        result = service.run(ResearchRequest.model_validate(data), log=_log)
-        result.command = "task"
-        atomic_write(Path(result.run_dir) / "result.json", result.model_dump_json(indent=2))
-        _emit(result)
+        _emit(service.run(ResearchRequest.model_validate(data), command="task", log=_log))
 
 
 def main() -> None:

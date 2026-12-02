@@ -16,11 +16,11 @@ from typing import Callable, Literal
 from pydantic import BaseModel, Field
 
 from .config import Settings, get_settings, resolve_source
-from .errors import ConfigError, InputError
+from .errors import ConfigError, InputError, NoCitableLiteratureError
 from .evaluate import EvalReport
-from .models import Corpus, Paper, Prisma, ResearchIntent, Usage
+from .models import ClaimKeywords, Corpus, Paper, Prisma, Usage
 from .store import CorpusStore
-from .requests import ResearchRequest
+from .requests import PROTOCOL_VERSION, ResearchRequest
 from .persistence import atomic_write
 from .diagnostics import describe_error
 
@@ -78,7 +78,32 @@ class Result(BaseModel):
     ok: bool = True
     command: str
     warnings: list[str] = Field(default_factory=list)
-    protocol_version: str = "1"
+    protocol_version: str = PROTOCOL_VERSION
+
+
+class CitationBrief(BaseModel):
+    id: str
+    doi: str | None = None
+    title: str = ""
+    year: int | None = None
+    first_author: str | None = None
+    venue: str | None = None
+    verdict: str = ""  # supports / partial / contradicts, as judged from the abstract
+    score: float = 0.0
+    evidence: str = ""  # what the abstract says about the claim
+
+
+class ClaimOutcome(BaseModel):
+    """Per-claim result of a run."""
+
+    id: str
+    text: str
+    stance: str = "support"  # support / oppose / neutral
+    status: Literal["found", "failed", "not_attempted"] = "failed"
+    rounds: int = 0  # keyword rounds used
+    keywords: ClaimKeywords | None = None  # the keywords of the last round
+    citable: list[CitationBrief] = Field(default_factory=list)
+    error: str | None = None
 
 
 class RunResult(Result):
@@ -95,6 +120,7 @@ class RunResult(Result):
     stop_reason: str | None = None
     error: dict[str, str] | None = None
     source: str | None = None
+    claims: list[ClaimOutcome] | None = None  # retrieval runs; None for offline deduplicate
 
 
 class DoctorResult(Result):
@@ -103,14 +129,6 @@ class DoctorResult(Result):
     version: str = ""
     capabilities: dict[str, bool] = Field(default_factory=dict)
     paths: dict[str, str] = Field(default_factory=dict)
-
-
-class IntentResult(Result):
-    intent: ResearchIntent
-    source: str
-    queries: list[str]
-    seeds: list[PaperBrief] = Field(default_factory=list)
-    usage: Usage
 
 
 class StatsResult(Result):
@@ -160,8 +178,7 @@ class TraverseResult(Result):
 
 
 RESULT_MODELS: dict[str, type[Result]] = {
-    "run": RunResult, "task": RunResult, "doctor": DoctorResult,
-    "intent": IntentResult, "build": RunResult, "agent": RunResult, "deduplicate": RunResult,
+    "run": RunResult, "task": RunResult, "doctor": DoctorResult, "deduplicate": RunResult,
     "stats": StatsResult, "eval": EvalResult, "export": ExportResult, "obsidian": ObsidianResult,
     "traverse": TraverseResult,
 }
@@ -172,7 +189,7 @@ def result_schemas() -> dict:
         "ok": {"const": False}, "command": {"type": "string"},
         "error": {"type": "object", "properties": {"code": {"type": "string"}, "message": {"type": "string"}}},
     }}
-    return {"protocol_version": "1", "request": ResearchRequest.model_json_schema(),
+    return {"protocol_version": PROTOCOL_VERSION, "request": ResearchRequest.model_json_schema(),
             "results": {name: model.model_json_schema() for name, model in RESULT_MODELS.items()}, "error": error}
 
 
@@ -189,18 +206,38 @@ def parse_years(s: str | None) -> tuple[int | None, int | None]:
         raise InputError("year range format: 2015-2025, 2015-, -2020, or 2020")
     years = (int(m.group(1)) if m.group(1) else None, int(m.group(2)) if m.group(2) else None)
     try:
-        return ResearchRequest(prompt="validate", years=years).years
+        return ResearchRequest(claims=["validate"], years=years).years
     except ValueError:
         raise InputError("year range must be ordered and between 1 and 9999") from None
 
 
-def collect_seeds(seed: list[str], seed_file: Path | None) -> list[str]:
-    from .pipeline.seeds import read_seed_file
+def collect_claims(claims: list[str] = (), claims_file: Path | None = None, stance: str | None = None) -> list:
+    """Claims from a structured text/JSON file plus repeated --claim options, ids assigned in order.
 
-    out = list(seed or [])
-    if seed_file:
-        out += read_seed_file(seed_file)
-    return list(dict.fromkeys(out))
+    `stance` is the default for claims that do not tag their own stance."""
+    from .models import normalize_claims
+    from .pipeline.claims import parse_claims_text
+
+    items: list = []
+    try:
+        if claims_file is not None:
+            path = Path(claims_file).expanduser()
+            if not path.is_file():
+                raise InputError(f"claims file not found: {path}")
+            items += [c.model_dump() for c in parse_claims_text(path.read_text(encoding="utf-8"), stance)]
+        taken = {c["id"] for c in items}
+        n = len(items)
+        for text in claims or []:
+            n += 1
+            while f"C{n}" in taken:
+                n += 1
+            items.append({"id": f"C{n}", "text": text})
+            taken.add(f"C{n}")
+        return normalize_claims(items, stance)
+    except InputError:
+        raise
+    except ValueError as exc:
+        raise InputError(str(exc)) from None
 
 
 def check_config(settings: Settings, source: str) -> None:
@@ -258,7 +295,7 @@ def summarize(corpus: Corpus, top: int = 10) -> CorpusSummary:
     ranked = sorted(corpus.papers, key=lambda p: (-indeg[p.id], -(p.relevance.score if p.relevance else 0)))
     m = corpus.meta
     return CorpusSummary(
-        topic=m.intent.topic if m.intent else None,
+        topic=m.intent.topic if m.intent else (m.prompt or None),
         n_papers=st.get("n_papers", len(corpus.papers)), n_seeds=st.get("n_seeds", 0),
         n_edges=st.get("n_edges", len(corpus.edges)), n_labeled_edges=st.get("n_labeled_edges", 0),
         n_retracted=st.get("n_retracted", 0), year_span=st.get("year_span"), by_origin=st.get("by_origin", {}),
@@ -340,33 +377,7 @@ def _close_clients(llm, oa, wos):
         oa.cache.close()
 
 
-def parse_intent(prompt: str, seeds: list[str] = (), years: tuple[int | None, int | None] = (None, None),
-                 source: Literal["auto", "wos", "openalex"] = "auto", log: Log = _quiet) -> IntentResult:
-    """Intent and candidate queries only, with optional seed resolution."""
-    from .pipeline import intent as intent_mod, query
-    from .pipeline.seeds import resolve_seeds
-    from .trace import Tracer
-
-    ResearchRequest(prompt=prompt, seeds=list(seeds), years=years, source=source)
-    settings = get_settings()
-    source = resolve_source(source, settings)
-    check_config(settings, source)
-    tracer = Tracer()
-    llm, oa, wos = make_clients(settings, tracer, source)
-    try:
-        found, missing = resolve_seeds(list(seeds), oa, wos) if seeds else ([], [])
-        warnings = [f"could not resolve seed: {m}" for m in missing]
-        for warning in warnings:
-            log(warning)
-        it = intent_mod.parse_intent(prompt, llm, found, years)
-        qs = query.build_wos_queries(it, llm) if source == "wos" else query.build_openalex_queries(it)
-        return IntentResult(command="intent", intent=it, source=source, queries=qs,
-                            seeds=[brief(p) for p in found], usage=tracer.usage, warnings=warnings)
-    finally:
-        _close_clients(llm, oa, wos)
-
-
-def _save_run(store, out_path, tracer, run, *, command, source, top, obsidian, error=None):
+def _save_run(store, out_path, tracer, run, *, command, source, top, obsidian, error=None, claims=None):
     """Persist outputs before marking a run complete; every path returned is absolute."""
     from .export import EXTENSIONS, export as render
     from .pipeline.relations import build_edges
@@ -392,7 +403,8 @@ def _save_run(store, out_path, tracer, run, *, command, source, top, obsidian, e
         outputs[fmt] = str(target)
     result = RunResult(command=command, complete=meta.complete, run_dir=str(run.directory), corpus=str(out_path),
                        source=source, outputs=outputs, summary=summarize(store.corpus, top),
-                       usage=tracer.usage, stop_reason=meta.stop_reason, error=error, warnings=list(meta.warnings))
+                       usage=tracer.usage, stop_reason=meta.stop_reason, error=error, warnings=list(meta.warnings),
+                       claims=claims(store) if claims else None)
     if obsidian:
         try:
             result.obsidian = write_obsidian(store.corpus, out_path)
@@ -414,11 +426,39 @@ def _save_run(store, out_path, tracer, run, *, command, source, top, obsidian, e
     return result
 
 
-def build(params, *, out: Path | None = None, obsidian: bool = True, keep_history: bool = False,
-          keep_cache: bool = False, top: int = 10, log: Log = _quiet) -> RunResult:
-    """Run the bounded pipeline, preserving checkpoints and explicit partial results."""
+def claim_outcomes(store: CorpusStore) -> list[ClaimOutcome]:
+    out = []
+    for rep in store.corpus.meta.claims:
+        briefs = []
+        for pid in rep.citable:
+            p = store.get(pid)
+            ev = next((e for e in p.claim_evidence if e.claim_id == rep.claim.id), None) if p else None
+            if p is None or ev is None:
+                continue
+            briefs.append(CitationBrief(id=p.id, doi=p.doi, title=p.title, year=p.year, venue=p.venue,
+                                        first_author=p.authors[0] if p.authors else None,
+                                        verdict=ev.verdict, score=ev.score, evidence=ev.evidence))
+        status = "not_attempted" if not rep.rounds and rep.status == "failed" else rep.status
+        out.append(ClaimOutcome(id=rep.claim.id, text=rep.claim.text, stance=rep.claim.stance, status=status,
+                                rounds=len(rep.rounds), keywords=rep.rounds[-1].keywords if rep.rounds else None,
+                                citable=briefs, error=rep.error))
+    return out
+
+
+def retrieve(params, *, out: Path | None = None, obsidian: bool = False, keep_history: bool = False,
+             keep_cache: bool = False, top: int = 10, request: ResearchRequest | None = None, command: str = "run",
+             log: Log = _quiet) -> RunResult:
+    """Claim-driven retrieval for a ClaimParams: for each claim, LLM keywords -> WoS/OpenAlex -> abstract judgement,
+    revising the keywords by the claim's stance until a paper is citable (at most `params.max_rounds` rounds).
+
+    Claims with no citable paper are reported as failed and make the run partial. When no claim at all found a
+    citable paper, the run is saved and NoCitableLiteratureError ("无法检索到可引用文献") is raised; its `result`
+    attribute holds the saved RunResult.
+    """
     from dataclasses import asdict, replace
-    from .pipeline.build import build_corpus
+    from .dedup import deduplicate as merge_versions
+    from .models import ClaimReport
+    from .pipeline.claims import search_claim
     from .runtime import RetrievalRun
     from .trace import Tracer
 
@@ -427,136 +467,77 @@ def build(params, *, out: Path | None = None, obsidian: bool = True, keep_histor
     if not 0 <= top <= 100:
         raise InputError("top must be between 0 and 100")
     check_config(settings, params.source)
-    run_dir, out_path = _run_paths(settings, params.prompt, out)
-    with RetrievalRun(settings, run_dir, kind="build", keep_history=keep_history, keep_cache=keep_cache) as run:
+    run_dir, out_path = _run_paths(settings, params.prompt or params.claims[0].text, out)
+    with RetrievalRun(settings, run_dir, kind="claim", keep_history=keep_history, keep_cache=keep_cache) as run:
         tracer = Tracer(run_dir / "trace.jsonl")
         tracer.max_tokens = params.max_tokens
-        tracer.log("start", command="build")
-        atomic_write(run_dir / "request.json", json.dumps(asdict(params), ensure_ascii=False, indent=2))
-        error = None
+        tracer.log("start", command=command, source=params.source, claims=len(params.claims))
+        atomic_write(run_dir / "request.json", request.model_dump_json(indent=2) if request is not None
+                     else json.dumps(asdict(params), ensure_ascii=False, indent=2, default=lambda o: o.model_dump()))
+        store = CorpusStore()
+        meta = store.corpus.meta
+        meta.complete, meta.stop_reason = False, "starting"
+        meta.prompt = params.prompt or "; ".join(c.text for c in params.claims)[:500]
+        meta.params = {k: v for k, v in asdict(params).items() if k not in ("claims", "prompt")}
+        meta.usage = tracer.usage
+        meta.claims = [ClaimReport(claim=c) for c in params.claims]
+        checkpoint = lambda: store.save(run_dir / "checkpoint.json")  # noqa: E731
+        checkpoint()
+        error, failed = None, []
         try:
             llm, oa, wos = make_clients(settings, tracer, params.source, run)
-            store = build_corpus(params, llm, oa, wos, tracer, out_path, log=log)
-        except (Exception, KeyboardInterrupt) as exc:
-            checkpoint = run_dir / "checkpoint.json"
-            if not checkpoint.exists():
-                raise
-            store = CorpusStore.load(checkpoint)
-            code, message, _ = describe_error(exc)
-            error = {"code": code, "message": message}
-            store.corpus.meta.complete = False
-            store.corpus.meta.stop_reason = code
-            store.corpus.meta.warnings.append(message)
-            store.corpus.meta.usage = tracer.usage
-            tracer.log("stopped", **error)
-        return _save_run(store, out_path, tracer, run, command="build", source=params.source,
-                         top=top, obsidian=obsidian, error=error)
-
-
-def extend(prompt: str, *, corpus: Path | None = None, seeds: list[str] = (),
-           years: tuple[int | None, int | None] = (None, None), threshold: float = 6.0, max_papers: int = 80,
-           max_steps: int = 12, max_tokens: int = 100000, label_edges: bool = False, obsidian: bool = True,
-           out: Path | None = None, keep_history: bool = False, keep_cache: bool = False, top: int = 10,
-           source: str = "auto", log: Log = _quiet) -> RunResult:
-    """Explore autonomously; continuation starts a fresh budget and never overwrites its input."""
-    from .agent import loop
-    from .agent.tools import AgentContext
-    from .models import Relevance
-    from .pipeline import intent as intent_mod, relations
-    from .pipeline.seeds import resolve_seeds
-    from .runtime import RetrievalRun
-    from .trace import Tracer
-
-    request = ResearchRequest(prompt=prompt, corpus=corpus, seeds=list(seeds), years=years, threshold=threshold,
-                              max_papers=max_papers, max_steps=max_steps, max_tokens=max_tokens, out=out,
-                              obsidian=obsidian, top=top, source=source)
-    settings = get_settings()
-    source = resolve_source(source, settings)
-    check_config(settings, source)
-    store = CorpusStore.load(corpus) if corpus else CorpusStore()
-    if len(store) > max_papers:
-        raise InputError(f"Input corpus already contains {len(store)} papers; increase max_papers")
-    if corpus and out and Path(out).resolve() == Path(corpus).resolve():
-        raise InputError("out must differ from the input corpus")
-    run_dir, out_path = _run_paths(settings, prompt, out)
-    with RetrievalRun(settings, run_dir, kind="agent", keep_history=keep_history, keep_cache=keep_cache) as run:
-        tracer = Tracer(run_dir / "trace.jsonl")  # usage is per invocation, not inherited
-        tracer.max_tokens = max_tokens
-        tracer.log("start", command="agent", source=source)
-        atomic_write(run_dir / "request.json", request.model_dump_json(indent=2))
-        meta = store.corpus.meta
-        if corpus:
-            meta.params.setdefault("previous_runs", []).append({"corpus": str(Path(corpus).resolve()),
-                                                               "usage": meta.usage.model_dump(), "prompt": meta.prompt})
-        meta.usage = tracer.usage
-        meta.complete, meta.stop_reason, meta.summary = False, "starting", None
-        meta.warnings = []
-        meta.prompt = prompt
-        meta.seeds = list(dict.fromkeys(meta.seeds + list(seeds)))
-        meta.params.setdefault("agent_runs", []).append(request.model_dump(mode="json"))
-        checkpoint = lambda: store.save(run_dir / "checkpoint.json")
-        checkpoint()
-        ctx = None
-        error = None
-        try:
-            llm, oa, wos = make_clients(settings, tracer, source, run)
-            if seeds:
-                found, missing = resolve_seeds(list(seeds), oa, wos)
-                meta.warnings.extend(f"could not resolve seed: {m}" for m in missing)
-                for paper in found:
-                    if not store.has(paper) and len(store) >= max_papers:
-                        raise InputError("Resolved seeds exceed max_papers")
-                    paper.relevance = Relevance(score=10, reason="seed")
-                    store.add(paper)
+            for i, claim in enumerate(params.claims):
+                try:
+                    report, papers = search_claim(claim, params, llm, oa, wos, tracer, log=log)
+                except NoCitableLiteratureError as exc:
+                    report = exc.report
+                    failed.append(claim.id)
+                    log(f"[red][{claim.id}] {exc}[/]")
+                    papers = []
+                report.citable = list(dict.fromkeys(store.add(p).id for p in papers))
+                meta.claims[i] = report
+                meta.queries = list(dict.fromkeys(meta.queries + [q for r in report.rounds for q in r.queries]))
+                meta.warnings = list(dict.fromkeys(meta.warnings + [w for r in report.rounds for w in r.warnings]))
                 checkpoint()
-            # The new task, including an explicit new year range, drives continuation screening.
-            meta.intent = intent_mod.parse_intent(prompt, llm, [p for p in store.papers if p.is_seed], years)
-            checkpoint()
-            log(f"Intent: {meta.intent.topic}")
-            ctx = AgentContext(corpus=store, llm=llm, oa=oa, wos=wos, intent=meta.intent, tracer=tracer,
-                               threshold=threshold, max_papers=max_papers, checkpoint=checkpoint)
-            loop.run_agent(ctx, prompt, max_steps, max_tokens, log=log)
-            meta.complete = ctx.finished
-            meta.stop_reason = "finished" if ctx.finished else (ctx.stop_reason or "unfinished")
-            if label_edges:
-                edges = relations.build_edges(store)
-                store.set_edges(edges)
-                relations.label_edges(edges, store, llm, meta.intent.language)
+            merge_versions(store, tracer)  # a preprint and its published version cited for one claim become one
+            for report in meta.claims:
+                report.citable = list(dict.fromkeys(store.canonical_id(pid) for pid in report.citable))
         except (Exception, KeyboardInterrupt) as exc:
             code, message, _ = describe_error(exc)
             error = {"code": code, "message": message}
-            meta.complete, meta.stop_reason = False, code
+            meta.stop_reason = code
             meta.warnings.append(message)
             tracer.log("stopped", **error)
-        if ctx is not None:
-            meta.summary = ctx.summary or None
-            if meta.prisma is not None:
-                meta.prisma.agent_added += ctx.n_added
-                meta.prisma.included = len(store)
+        if error is None:
+            if failed:
+                exc = NoCitableLiteratureError(failed, params.max_rounds)
+                error = {"code": exc.code, "message": str(exc)}
+                meta.stop_reason = exc.code
+                meta.warnings.append(str(exc))
+            else:
+                meta.complete, meta.stop_reason = True, "completed"
         checkpoint()
-        return _save_run(store, out_path, tracer, run, command="agent", source=source,
-                         top=top, obsidian=obsidian, error=error)
+        result = _save_run(store, out_path, tracer, run, command=command, source=params.source, top=top,
+                           obsidian=obsidian, error=error, claims=claim_outcomes)
+    if error is not None and error["code"] == NoCitableLiteratureError.code and len(failed) == len(params.claims):
+        exc = NoCitableLiteratureError(failed, params.max_rounds)
+        exc.result = result
+        raise exc
+    return result
 
 
-def run(request: ResearchRequest | dict, *, log: Log = _quiet) -> RunResult:
-    """The primary public API for people and delegating agents."""
-    from .pipeline.build import params_for_tier
+def run(request: ResearchRequest | dict, *, command: str = "run", keep_history: bool = False, keep_cache: bool = True,
+        log: Log = _quiet) -> RunResult:
+    """The primary public API for people and delegating agents: find citable literature for each claim."""
+    from .pipeline.claims import claim_params_for_tier
 
     request = ResearchRequest.model_validate(request)
-    params = params_for_tier(request.tier, request.prompt, source=request.source, seeds=request.seeds,
-                            years=request.years, max_papers=request.max_papers,
-                            threshold=request.threshold, max_tokens=request.max_tokens)
-    if request.mode == "pipeline":
-        result = build(params, out=request.out, obsidian=request.obsidian, keep_cache=True, top=request.top, log=log)
-    else:
-        result = extend(request.prompt, corpus=request.corpus, seeds=request.seeds, years=request.years,
-                        source=request.source, max_papers=params.max_papers, max_steps=request.max_steps,
-                        max_tokens=request.max_tokens, threshold=request.threshold, out=request.out,
-                        obsidian=request.obsidian, keep_cache=True, top=request.top, log=log)
-    result.command = "run"
-    atomic_write(Path(result.run_dir) / "request.json", request.model_dump_json(indent=2))
-    atomic_write(Path(result.run_dir) / "result.json", result.model_dump_json(indent=2))
-    return result
+    params = claim_params_for_tier(request.tier, request.claims, stance=request.stance, prompt=request.prompt,
+                                   source=request.source, years=request.years, max_rounds=request.max_rounds,
+                                   threshold=request.threshold, max_per_claim=request.max_per_claim,
+                                   max_tokens=request.max_tokens)
+    return retrieve(params, out=request.out, obsidian=request.obsidian, keep_history=keep_history,
+                    keep_cache=keep_cache, top=request.top, request=request, command=command, log=log)
 
 
 def deduplicate(corpus: Path, out: Path, *, obsidian: bool = True, top: int = 10) -> RunResult:
