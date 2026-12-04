@@ -16,7 +16,7 @@
         "id": "C1",
         "text": "Landscape architecture professionals receive low pay and work long hours relative to professions requiring comparable education.",
         "role": "economic return",
-        "assessment": "gap",
+        "assessment": "unfound",
         "outcomes": [
           {"stance": "support", "status": "failed", "rounds": 5,
            "run_id": "landscape-architecture-professionals-rec-20261205-001241-344205"}
@@ -26,7 +26,7 @@
         "id": "C2",
         "text": "Employment prospects for landscape architecture graduates have declined in recent years.",
         "role": "labor market",
-        "assessment": "gap",
+        "assessment": "unfound",
         "outcomes": [
           {"stance": "support", "status": "failed", "rounds": 5,
            "run_id": "landscape-architecture-professionals-rec-20261205-001241-344205"}

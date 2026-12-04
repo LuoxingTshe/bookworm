@@ -272,12 +272,14 @@ class Corpus(BaseModel):
 # ---------- claim trees ----------
 # A main claim decomposed into sub-claims whose leaves are searched like ordinary claims. The tree records who
 # proposed the decomposition, how each node was interpreted, every leaf search and the researcher's decision on
-# each gap; assessments are derived from the leaf outcomes by ClaimTree.rollup().
+# unfound node; assessments are derived from the leaf outcomes by ClaimTree.rollup(). The program never calls
+# anything a research gap: a leaf without literature is "unfound", and only the researcher's decision "gap"
+# declares a true gap.
 TREE_VERSION = "1"
 MAX_TREE_DEPTH = 3  # the root is depth 1
 MAX_TREE_LEAVES = 20
-Assessment = Literal["pending", "supported", "contested", "contradicted", "addressed", "partial", "gap"]
-GapDecision = Literal["contribution", "retrieval_limit", "drop"]
+Assessment = Literal["pending", "supported", "contested", "contradicted", "addressed", "partial", "unfound"]
+Decision = Literal["gap", "retrieval_limit", "drop"]  # gap: a true research gap, declared only by the researcher
 
 
 class LeafOutcome(BaseModel):
@@ -310,7 +312,7 @@ class TreeNode(BaseModel):
     children: list[TreeNode] = Field(default_factory=list)
     outcomes: list[LeafOutcome] = Field(default_factory=list)  # leaves only
     assessment: Assessment = "pending"  # derived; recomputed by ClaimTree.rollup()
-    decision: GapDecision | None = None  # the researcher's reading of a gap or weak branch
+    decision: Decision | None = None  # the researcher's reading of an unfound or weak branch
     note: str | None = None
 
     @field_validator("stance", mode="before")
@@ -338,7 +340,7 @@ def _leaf_assessment(outcomes: list[LeafOutcome]) -> str:
         return "contradicted"
     if "neutral" in found:
         return "addressed"
-    return "gap" if failed else "pending"
+    return "unfound" if failed else "pending"
 
 
 def _combine(node: TreeNode, children: list[str]) -> str:
@@ -348,8 +350,8 @@ def _combine(node: TreeNode, children: list[str]) -> str:
         return "pending"
     if all(a == "supported" for a in children):
         return "supported"
-    if all(a == "gap" for a in children):
-        return "gap"
+    if all(a == "unfound" for a in children):
+        return "unfound"
     if any(a in ("contested", "contradicted") for a in children):
         return "contested"
     return "partial"

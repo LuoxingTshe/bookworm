@@ -34,7 +34,7 @@ def test_example_round_trips_and_its_stored_assessments_match_the_rollup():
     example = ClaimTree.model_validate(data)
     stored = {i: n.assessment for i, n in example.nodes().items()}
     assert {i: n.assessment for i, n in example.rollup().nodes().items()} == stored
-    assert stored == {"R": "partial", "C1": "gap", "C2": "gap", "C3": "supported"}
+    assert stored == {"R": "partial", "C1": "unfound", "C2": "unfound", "C3": "supported"}
     assert ClaimTree.model_validate_json(example.model_dump_json()) == example
     assert example.root.original == "景观设计不适合当代年轻人。" and example.root.alternatives
 
@@ -61,14 +61,14 @@ def test_dropped_branches_are_not_searched_or_counted():
                                    "children": [leaf("B1", failed()), leaf("B2", failed())]}).rollup()
     assert [c.id for c in t.leaf_claims()] == ["C1"]
     assert len(t.leaf_claims(include_decided=True)) == 3
-    assert t.root.assessment == "supported" and t.nodes()["B"].assessment == "gap"
+    assert t.root.assessment == "supported" and t.nodes()["B"].assessment == "unfound"
 
 
 # ---------- rollup ----------
 @pytest.mark.parametrize("outcomes, expected", [
     ((), "pending"),
     ((found(),), "supported"),
-    ((failed(),), "gap"),
+    ((failed(),), "unfound"),
     ((found(), found("oppose")), "contested"),
     ((failed(), found("oppose")), "contradicted"),
     ((found("neutral"),), "addressed"),
@@ -83,12 +83,12 @@ def test_leaf_assessment(outcomes, expected):
 @pytest.mark.parametrize("combine, left, right, expected", [
     ("all", found(), found(), "supported"),
     ("all", found(), failed(), "partial"),
-    ("all", failed(), failed(), "gap"),
+    ("all", failed(), failed(), "unfound"),
     ("all", found(), None, "pending"),
     ("all", found(), found("oppose"), "contested"),
     ("any", failed(), found(), "supported"),
     ("any", failed(), None, "pending"),
-    ("any", failed(), failed(), "gap"),
+    ("any", failed(), failed(), "unfound"),
 ])
 def test_internal_nodes_combine_their_children(combine, left, right, expected):
     t = tree(leaf("C1", left), leaf("C2", *([right] if right else [])), combine=combine).rollup()
@@ -97,14 +97,20 @@ def test_internal_nodes_combine_their_children(combine, left, right, expected):
 
 def test_rollup_recomputes_a_stale_assessment():
     t = tree(leaf("C1", failed(), assessment="supported"), leaf("C2", failed())).rollup()
-    assert t.root.assessment == "gap" and t.nodes()["C1"].assessment == "gap"
+    assert t.root.assessment == "unfound" and t.nodes()["C1"].assessment == "unfound"
 
 
-def test_gap_decisions_are_kept_and_do_not_change_the_assessment():
-    t = tree(leaf("C1", failed(), decision="contribution", note="few studies"),
+def test_only_the_researcher_declares_a_gap_and_the_decision_leaves_the_assessment_alone():
+    t = tree(leaf("C1", failed(), decision="gap", note="few studies"),
              leaf("C2", failed(), decision="retrieval_limit", note="ASLA surveys are not indexed")).rollup()
-    assert t.root.assessment == "gap"
-    assert [n.decision for n in t.root.children] == ["contribution", "retrieval_limit"]
+    assert t.root.assessment == "unfound"
+    assert [n.decision for n in t.root.children] == ["gap", "retrieval_limit"]
+    assert all(n.assessment != "gap" for n in t.nodes().values())
+
+
+def test_the_program_cannot_store_gap_as_an_assessment():
+    with pytest.raises(ValidationError):
+        tree(leaf("C1", failed(), assessment="gap"), leaf("C2"))
 
 
 # ---------- shape ----------
