@@ -65,3 +65,36 @@ Select Bookworm in each client and ask it to find papers supporting one claim, u
 ```
 
 The result includes evidence, verdicts, DOI when available, warnings, usage, completion status and server-relative artifact names under the run ID. Inspect `complete` even when `ok` is true. The request waits for retrieval to finish. If the client times out, check the run directory before retrying because the server can still be working. Retrievals sharing the results directory use the existing nonblocking lock and report `busy` on contention.
+
+## Update an existing deployment
+
+Use a persistent checkout on Ubuntu so you can update it after a reboot. If your previous checkout is under `/tmp`, clone the repository once into your home directory.
+
+```sh
+mkdir -p "$HOME/src"
+git clone https://github.com/LuoxingTshe/bookworm.git "$HOME/src/bookworm"
+```
+
+After pushing an update to GitHub, run the following from the Ubuntu host. If you already keep the checkout elsewhere, use that directory in the first command.
+
+```sh
+cd "$HOME/src/bookworm" &&
+git switch main &&
+git pull --ff-only origin main &&
+git rev-parse --short HEAD &&
+sudo /opt/bookworm/venv/bin/python -m pip install --upgrade '.[mcp]' &&
+sudo /opt/bookworm/venv/bin/python -m pip check &&
+sudo systemctl restart bookworm-mcp
+```
+
+The install uses the virtual environment that systemd already runs. Keep the deployment settings in `/etc/bookworm/mcp.env` and the research data in `/var/lib/bookworm`. If an update requires a change to the systemd unit, review it, install the updated unit in `/etc/systemd/system/`, and run `sudo systemctl daemon-reload` before restarting the service.
+
+Check the endpoint after restart. Substitute your own public hostname.
+
+```sh
+curl -fsS --retry 5 --retry-delay 1 --max-time 10 \
+  https://books.example.org/.well-known/oauth-protected-resource/mcp
+curl -i --max-time 10 -X POST https://books.example.org/mcp
+```
+
+Expect the OAuth metadata followed by a `401` Bearer challenge for the unauthenticated request. Run a quick `search_claims` call from a connected client to verify retrieval. If the update changes the MCP tool names or parameters, refresh the tool list in the client before testing.
