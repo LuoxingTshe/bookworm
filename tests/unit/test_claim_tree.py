@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from bookworm.models import MAX_CLAIMS, ClaimTree, LeafOutcome
+from bookworm.models import MAX_TREE_LEAVES, ClaimTree, LeafOutcome
 from bookworm.requests import ResearchRequest
 
 EXAMPLE = Path(__file__).resolve().parents[2] / "examples" / "claim_tree.json"
@@ -114,7 +114,7 @@ def test_gap_decisions_are_kept_and_do_not_change_the_assessment():
     ([], "at least two"),
     ([leaf("C1"), {"id": "B", "text": "b", "outcomes": [found().model_dump()],
                    "children": [leaf("B1"), leaf("B2")]}], "only its leaves"),
-    ([leaf(f"C{i}") for i in range(MAX_CLAIMS + 1)], "at most"),
+    ([leaf(f"C{i}") for i in range(MAX_TREE_LEAVES + 1)], "at most"),
 ])
 def test_invalid_shapes_are_rejected(children, message):
     with pytest.raises(ValidationError, match=message):
@@ -126,11 +126,15 @@ def test_depth_is_limited():
         if depth == 1:
             return leaf(f"L{depth}")
         return {"id": f"N{depth}", "text": "n", "children": [chain(depth - 1), leaf(f"S{depth}")]}
-    tree(chain(3), leaf("X"))  # root + 3 levels = depth 4
+    tree(chain(2), leaf("X"))  # root > branch > leaf = depth 3
     with pytest.raises(ValidationError, match="deeper"):
-        tree(chain(4), leaf("X"))
+        tree(chain(3), leaf("X"))
 
 
 def test_unknown_stance_is_rejected():
     with pytest.raises(ValidationError, match="unknown stance"):
         tree(leaf("C1", stance="maybe"), leaf("C2"))
+
+
+def test_twenty_leaves_are_allowed():
+    tree(*[leaf(f"C{i}") for i in range(MAX_TREE_LEAVES)])

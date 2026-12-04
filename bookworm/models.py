@@ -274,7 +274,8 @@ class Corpus(BaseModel):
 # proposed the decomposition, how each node was interpreted, every leaf search and the researcher's decision on
 # each gap; assessments are derived from the leaf outcomes by ClaimTree.rollup().
 TREE_VERSION = "1"
-MAX_TREE_DEPTH = 4  # the root is depth 1
+MAX_TREE_DEPTH = 3  # the root is depth 1
+MAX_TREE_LEAVES = 20
 Assessment = Literal["pending", "supported", "contested", "contradicted", "addressed", "partial", "gap"]
 GapDecision = Literal["contribution", "retrieval_limit", "drop"]
 
@@ -380,8 +381,8 @@ class ClaimTree(BaseModel):
             leaves += node.is_leaf
         if root.is_leaf:
             raise ValueError("a claim tree needs at least two sub-claims under the main claim")
-        if leaves > MAX_CLAIMS:
-            raise ValueError(f"at most {MAX_CLAIMS} leaves per tree, the claims one request can search")
+        if leaves > MAX_TREE_LEAVES:
+            raise ValueError(f"at most {MAX_TREE_LEAVES} leaves per tree")
         return root
 
     def nodes(self) -> dict[str, TreeNode]:
