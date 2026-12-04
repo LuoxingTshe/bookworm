@@ -1,0 +1,47 @@
+{
+  "version": "1",
+  "decomposer": "agent:claude",
+  "edited": false,
+  "created_at": "2026-12-05T00:12:00+00:00",
+  "root": {
+    "id": "R",
+    "text": "Landscape architecture is not a suitable career for today's young people.",
+    "original": "景观设计不适合当代年轻人。",
+    "interpretation": "landscape architecture as a career choice",
+    "alternatives": ["designed landscapes do not meet young people's needs"],
+    "combine": "all",
+    "assessment": "partial",
+    "children": [
+      {
+        "id": "C1",
+        "text": "Landscape architecture professionals receive low pay and work long hours relative to professions requiring comparable education.",
+        "role": "economic return",
+        "assessment": "gap",
+        "outcomes": [
+          {"stance": "support", "status": "failed", "rounds": 5,
+           "run_id": "landscape-architecture-professionals-rec-20261205-001241-344205"}
+        ]
+      },
+      {
+        "id": "C2",
+        "text": "Employment prospects for landscape architecture graduates have declined in recent years.",
+        "role": "labor market",
+        "assessment": "gap",
+        "outcomes": [
+          {"stance": "support", "status": "failed", "rounds": 5,
+           "run_id": "landscape-architecture-professionals-rec-20261205-001241-344205"}
+        ]
+      },
+      {
+        "id": "C3",
+        "text": "Landscape architecture practitioners, especially early-career designers, experience high occupational stress and burnout.",
+        "role": "working conditions versus young people's expectations",
+        "assessment": "supported",
+        "outcomes": [
+          {"stance": "support", "status": "found", "rounds": 3, "citable": ["W7215613682"],
+           "run_id": "landscape-architecture-professionals-rec-20261205-001241-344205"}
+        ]
+      }
+    ]
+  }
+}

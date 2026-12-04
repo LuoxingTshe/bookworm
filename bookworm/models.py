@@ -267,3 +267,151 @@ class Corpus(BaseModel):
     papers: list[Paper] = Field(default_factory=list)
     edges: list[Edge] = Field(default_factory=list)
     stats: dict = Field(default_factory=dict)
+
+
+# ---------- claim trees ----------
+# A main claim decomposed into sub-claims whose leaves are searched like ordinary claims. The tree records who
+# proposed the decomposition, how each node was interpreted, every leaf search and the researcher's decision on
+# each gap; assessments are derived from the leaf outcomes by ClaimTree.rollup().
+TREE_VERSION = "1"
+MAX_TREE_DEPTH = 4  # the root is depth 1
+Assessment = Literal["pending", "supported", "contested", "contradicted", "addressed", "partial", "gap"]
+GapDecision = Literal["contribution", "retrieval_limit", "drop"]
+
+
+class LeafOutcome(BaseModel):
+    """One search of a leaf, as reported by run / task / search_claims for the claim with the leaf's id."""
+
+    stance: Stance = "support"
+    status: Literal["found", "failed", "not_attempted"] = "failed"
+    run_id: str | None = None  # run directory name; a leaf may be searched again in later runs
+    rounds: int = 0
+    citable: list[str] = Field(default_factory=list)  # paper ids, strongest first
+
+    @field_validator("stance", mode="before")
+    @classmethod
+    def _canonical_stance(cls, value):
+        return parse_stance(value) or "support"
+
+
+class TreeNode(BaseModel):
+    """A claim in the tree. A node with children holds when its children hold, all of them or any one."""
+
+    id: str
+    text: str  # the statement as searched (English for retrieval)
+    original: str | None = None  # the researcher's own wording, e.g. the Chinese main claim
+    interpretation: str | None = None  # the reading chosen when the wording allows several
+    alternatives: list[str] = Field(default_factory=list)  # readings considered and not chosen
+    role: str | None = None  # why the parent needs this node, e.g. "acquisition accuracy"
+    context: str | None = None  # extra disambiguation passed to the search with the ancestors
+    stance: Stance = "support"  # the stance a search of this leaf uses
+    combine: Literal["all", "any"] = "all"  # how children establish this node
+    children: list[TreeNode] = Field(default_factory=list)
+    outcomes: list[LeafOutcome] = Field(default_factory=list)  # leaves only
+    assessment: Assessment = "pending"  # derived; recomputed by ClaimTree.rollup()
+    decision: GapDecision | None = None  # the researcher's reading of a gap or weak branch
+    note: str | None = None
+
+    @field_validator("stance", mode="before")
+    @classmethod
+    def _canonical_stance(cls, value):
+        return parse_stance(value) or "support"
+
+    @property
+    def is_leaf(self) -> bool:
+        return not self.children
+
+    def walk(self, depth: int = 1, ancestors: tuple[TreeNode, ...] = ()):
+        """Yield (node, depth, ancestors) depth-first, parents before children."""
+        yield self, depth, ancestors
+        for child in self.children:
+            yield from child.walk(depth + 1, (*ancestors, self))
+
+
+def _leaf_assessment(outcomes: list[LeafOutcome]) -> str:
+    found = {o.stance for o in outcomes if o.status == "found"}
+    failed = {o.stance for o in outcomes if o.status == "failed"}
+    if "support" in found:
+        return "contested" if "oppose" in found else "supported"
+    if "oppose" in found:
+        return "contradicted"
+    if "neutral" in found:
+        return "addressed"
+    return "gap" if failed else "pending"
+
+
+def _combine(node: TreeNode, children: list[str]) -> str:
+    if node.combine == "any" and "supported" in children:
+        return "supported"
+    if "pending" in children:
+        return "pending"
+    if all(a == "supported" for a in children):
+        return "supported"
+    if all(a == "gap" for a in children):
+        return "gap"
+    if any(a in ("contested", "contradicted") for a in children):
+        return "contested"
+    return "partial"
+
+
+class ClaimTree(BaseModel):
+    """A decomposed main claim, saved with the runs that searched its leaves."""
+
+    version: str = TREE_VERSION
+    root: TreeNode
+    decomposer: str = "human"  # e.g. "bookworm:<model>:<prompt version>", "agent:<client>", "human"
+    edited: bool = False  # a person changed the proposed decomposition
+    created_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat(timespec="seconds"))
+
+    @field_validator("root")
+    @classmethod
+    def _valid_shape(cls, root: TreeNode) -> TreeNode:
+        ids, leaves = set(), 0
+        for node, depth, _ in root.walk():
+            if node.id in ids:
+                raise ValueError(f"tree node ids must be unique; {node.id!r} repeats")
+            ids.add(node.id)
+            if depth > MAX_TREE_DEPTH:
+                raise ValueError(f"node {node.id} is deeper than {MAX_TREE_DEPTH} levels")
+            if node.children and len(node.children) < 2:
+                raise ValueError(f"node {node.id} has one child; split it into two or more, or make it a leaf")
+            if node.children and node.outcomes:
+                raise ValueError(f"node {node.id} has children, so only its leaves can carry search outcomes")
+            leaves += node.is_leaf
+        if root.is_leaf:
+            raise ValueError("a claim tree needs at least two sub-claims under the main claim")
+        if leaves > MAX_CLAIMS:
+            raise ValueError(f"at most {MAX_CLAIMS} leaves per tree, the claims one request can search")
+        return root
+
+    def nodes(self) -> dict[str, TreeNode]:
+        return {node.id: node for node, _, _ in self.root.walk()}
+
+    def leaf_claims(self, *, include_decided: bool = False) -> list[Claim]:
+        """The leaves as claims for one request, each with its chain of parent claims as context.
+
+        Leaves under a branch the researcher dropped are left out unless include_decided."""
+        out = []
+        for node, _, ancestors in self.root.walk():
+            if not node.is_leaf:
+                continue
+            if not include_decided and any(n.decision == "drop" for n in (*ancestors, node)):
+                continue
+            chain = " > ".join(a.text for a in ancestors)
+            role = f" ({node.role})" if node.role else ""
+            context = f"Sub-claim of: {chain}{role}." + (f" {node.context}" if node.context else "")
+            out.append(Claim(id=node.id, text=node.text, context=context, stance=node.stance))
+        return out
+
+    def rollup(self) -> ClaimTree:
+        """Derive every node's assessment from the leaf outcomes, bottom-up, in place."""
+        def visit(node: TreeNode) -> str:
+            if node.is_leaf:
+                node.assessment = _leaf_assessment(node.outcomes)
+            else:
+                assessed = [(visit(c), c.decision) for c in node.children]
+                kept = [a for a, decision in assessed if decision != "drop"]
+                node.assessment = _combine(node, kept) if kept else "pending"
+            return node.assessment
+        visit(self.root)
+        return self
