@@ -24,8 +24,10 @@ dependencies = [
 
 [project.scripts]
 bookworm = "bookworm.cli:main"
+bookworm-mcp = "bookworm.mcp_server:main"
 
 [project.optional-dependencies]
+mcp = ["mcp>=1.30,<2"]
 dev = ["pytest>=8", "respx>=0.21", "pyyaml>=6", "build>=1.2", "ruff>=0.9"]
 
 [tool.setuptools.packages.find]

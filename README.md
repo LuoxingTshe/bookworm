@@ -8,6 +8,8 @@ Formerly **SCIBooster**. Existing corpus files, legacy environment names and Obs
 
 ## Install
 
+For Claude Cowork and ChatGPT Work, see [Deploy the remote MCP server on Ubuntu](deploy/README.md).
+
 Python 3.10+ on macOS or Linux.
 
 ```bash

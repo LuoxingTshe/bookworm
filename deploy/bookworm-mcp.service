@@ -1,0 +1,22 @@
+[Unit]
+Description=Bookworm literature retrieval MCP server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+DynamicUser=yes
+StateDirectory=bookworm
+WorkingDirectory=/var/lib/bookworm
+Environment=BOOKWORM_HOME=/var/lib/bookworm
+EnvironmentFile=/etc/bookworm/mcp.env
+ExecStart=/opt/bookworm/venv/bin/bookworm-mcp
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

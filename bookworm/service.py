@@ -130,6 +130,18 @@ class DoctorResult(Result):
     paths: dict[str, str] = Field(default_factory=dict)
 
 
+class SearchResult(Result):
+    """Remote retrieval response. Artifact names are relative to the server's run directory."""
+    complete: bool = False
+    run_id: str | None = None
+    artifacts: dict[str, str] = Field(default_factory=dict)
+    source: str | None = None
+    claims: list[ClaimOutcome] = Field(default_factory=list)
+    usage: Usage | None = None
+    stop_reason: str | None = None
+    error: dict[str, str] | None = None
+
+
 class StatsResult(Result):
     corpus: str
     summary: CorpusSummary
@@ -177,6 +189,7 @@ class TraverseResult(Result):
 
 
 RESULT_MODELS: dict[str, type[Result]] = {
+    "search_claims": SearchResult,
     "run": RunResult, "task": RunResult, "doctor": DoctorResult, "deduplicate": RunResult,
     "stats": StatsResult, "eval": EvalResult, "export": ExportResult, "obsidian": ObsidianResult,
     "traverse": TraverseResult,
@@ -535,6 +548,27 @@ def run(request: ResearchRequest | dict, *, command: str = "run", keep_history: 
                                    max_tokens=request.max_tokens)
     return retrieve(params, out=request.out, obsidian=request.obsidian, keep_history=keep_history,
                     keep_cache=keep_cache, top=request.top, request=request, command=command, log=log)
+
+
+def search_claims(request: ResearchRequest) -> SearchResult:
+    """Run a remote search with server-managed storage and preserve partial evidence."""
+    command = "search_claims"
+    try:
+        if request.out is not None or request.obsidian:
+            raise InputError("Remote searches use server-managed output")
+        saved = run(request, command=command)
+    except NoCitableLiteratureError as exc:
+        saved = exc.result
+        ok = False
+    except Exception as exc:
+        code, message, _ = describe_error(exc)
+        return SearchResult(command=command, ok=False, stop_reason=code, error={"code": code, "message": message})
+    else:
+        ok = saved.ok
+    return SearchResult(command=command, ok=ok, complete=saved.complete, run_id=Path(saved.run_dir).name,
+                        artifacts={key: Path(value).name for key, value in {"corpus": saved.corpus, **saved.outputs}.items()},
+                        source=saved.source, claims=saved.claims or [], warnings=saved.warnings, usage=saved.usage,
+                        stop_reason=saved.stop_reason, error=saved.error)
 
 
 def deduplicate(corpus: Path, out: Path, *, obsidian: bool = True, top: int = 10) -> RunResult:
